@@ -21,10 +21,12 @@ pub struct LaunchContext {
     /// 关联的附加工作目录列表（跨多仓联动时由 M1 透传给 `--add-dir` 等原生参数）。
     pub extra_dirs: Vec<PathBuf>,
     pub lease_id: Option<String>,
-    /// 所属顶层会话的白板路径（`~/.aperture/sessions/<session_id>/board.jsonl`）。
+    /// 所属顶层会话预留的白板路径（内部结构体字段，绝不通过环境变量主动暴露给模型）。
     pub board_path: PathBuf,
+    /// 当前引擎在本任务会话下的原生辅助目录（`~/.aperture/sessions/<session_id>/native/<engine>/`）。
+    pub native_dir: PathBuf,
     pub target: EngineTarget,
-    /// 该成员在当前选中引擎上已绑定的原生会话 ID（用于 `resume` 续聊）。
+    /// 该成员在当前选中 `engine:profile` 槽位上已绑定的原生会话 ID（用于原生 `resume` 续聊）。
     pub native_session_id: Option<String>,
     /// 合并后的环境变量（公共继承 Env + 引擎隔离 Env + Aperture 会话元变量）。
     pub env: BTreeMap<String, String>,
@@ -89,10 +91,11 @@ pub fn prepare_launch(
 
     let target = switcher.select(paths, &effective_req)?;
     let native_session_id = member
-        .engine_bindings
-        .get(target.engine.as_str())
-        .cloned();
+        .native_session_for(target.engine.as_str(), &target.profile_name)
+        .map(str::to_string);
     let board_path = strip_verbatim_prefix(&session.board_path(paths));
+    let native_dir =
+        strip_verbatim_prefix(&paths.session_native_engine_dir(&session.session_id, target.engine.as_str()));
 
     // 环境变量叠加顺序：项目公共 Env -> 引擎账号隔离 Env -> 会话级原生续聊目录与元信息。
     let mut env = ws.inheritance.shared_env.clone();
@@ -100,11 +103,9 @@ pub fn prepare_launch(
         env.insert(k.clone(), v.clone());
     }
     if target.engine == EngineKind::Pi {
-        let pi_session_dir =
-            strip_verbatim_prefix(&paths.session_native_engine_dir(&session.session_id, "pi"));
         env.insert(
             "PI_CODING_AGENT_SESSION_DIR".to_string(),
-            pi_session_dir.to_string_lossy().into_owned(),
+            native_dir.to_string_lossy().into_owned(),
         );
     }
     let extra_dirs: Vec<PathBuf> = ws
@@ -127,10 +128,6 @@ pub fn prepare_launch(
         "APERTURE_ENGINE_PROFILE".to_string(),
         format!("{}:{}", target.engine.as_str(), target.profile_name),
     );
-    env.insert(
-        "APERTURE_BOARD_PATH".to_string(),
-        board_path.to_string_lossy().into_owned(),
-    );
 
     Ok(LaunchContext {
         session_id: session.session_id.clone(),
@@ -141,6 +138,7 @@ pub fn prepare_launch(
         extra_dirs,
         lease_id: member.lease_id.clone(),
         board_path,
+        native_dir,
         target,
         native_session_id,
         env,

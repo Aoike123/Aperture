@@ -2,7 +2,10 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 剥离 Windows 扩展路径前缀（`\\?\` 与 `\\?\UNC\`），
 /// 避免 `git` 或 `cmd /C mklink /J` 处理长路径前缀时出错。
@@ -144,6 +147,81 @@ pub fn write_text_file(path: &Path, content: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
+/// 将 UTF-8 文本原子写入目标文件：先写同目录临时文件再重命名替换，防止半写损坏原生会话。
+pub fn atomic_write_text_file(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tmp");
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
+
+    if let Err(e) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write temp file {}: {e}", tmp_path.display()));
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+            if let Err(retry_err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("failed to replace {}: {retry_err}", path.display()));
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to move temp file to {}: {rename_err}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 解析当前用户的主目录（优先 `USERPROFILE`，其次 `HOME`）。
+pub fn user_home_dir() -> Result<PathBuf, String> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(|home| strip_verbatim_prefix(&PathBuf::from(home)))
+        .ok_or_else(|| "cannot resolve user home directory (USERPROFILE/HOME unset)".to_string())
+}
+
+/// 返回本机默认 Codex 状态目录（`<home>/.codex`）。
+pub fn default_codex_home_dir() -> Result<PathBuf, String> {
+    Ok(user_home_dir()?.join(".codex"))
+}
+
+/// 返回本机默认 Claude Code 配置与会话目录（`<home>/.claude`）。
+pub fn default_claude_config_dir() -> Result<PathBuf, String> {
+    Ok(user_home_dir()?.join(".claude"))
+}
+
+/// 返回本机 Antigravity CLI 官方插件目录：
+/// 优先读取 `APERTURE_AGY_PLUGINS_DIR`（便于离线测试隔离），否则使用 `<home>/.gemini/config/plugins`。
+pub fn default_agy_plugins_dir() -> Result<PathBuf, String> {
+    if let Ok(custom) = std::env::var("APERTURE_AGY_PLUGINS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Ok(strip_verbatim_prefix(Path::new(trimmed)));
+        }
+    }
+    Ok(user_home_dir()?.join(".gemini").join("config").join("plugins"))
+}
+
 /// 获取当前 UNIX 时间戳（单位：秒）。
 pub fn now_epoch_secs() -> u64 {
     SystemTime::now()
@@ -167,11 +245,7 @@ impl AperturePaths {
                 return Ok(Self::from_root(strip_verbatim_prefix(Path::new(trimmed))));
             }
         }
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| "cannot resolve user home directory (USERPROFILE/HOME unset)".to_string())?;
-        Ok(Self::from_root(strip_verbatim_prefix(&PathBuf::from(home).join(".aperture"))))
+        Ok(Self::from_root(user_home_dir()?.join(".aperture")))
     }
 
     pub fn from_root(root: impl Into<PathBuf>) -> Self {
@@ -225,14 +299,46 @@ impl AperturePaths {
         self.session_dir(session_id).join("session.toml")
     }
 
-    /// 会话级共享白板路径（挂在会话目录下，按需懒创建）。
+    /// 会话级共享白板路径（预留给未来多成员协作，当前 M1 单人场景绝不主动生成或暴露）。
     pub fn session_board_file(&self, session_id: &str) -> PathBuf {
         self.session_dir(session_id).join("board.jsonl")
+    }
+
+    /// 会话级纯净可见对话账本路径（`sessions/<session_id>/transcript.jsonl`），只记录用户原话与可见答复。
+    pub fn session_transcript_file(&self, session_id: &str) -> PathBuf {
+        self.session_dir(session_id).join("transcript.jsonl")
+    }
+
+    /// 会话级运行轨迹看板日志路径（`sessions/<session_id>/trace.jsonl`），支持通过配置或参数零开销关闭。
+    pub fn session_trace_file(&self, session_id: &str) -> PathBuf {
+        self.session_dir(session_id).join("trace.jsonl")
     }
 
     /// 某个引擎在当前任务会话下存放原生续聊文件的目录（`sessions/<session_id>/native/<引擎>/`）。
     pub fn session_native_engine_dir(&self, session_id: &str, engine: &str) -> PathBuf {
         self.session_dir(session_id).join("native").join(engine)
+    }
+
+    /// 供 Pi `--append-system-prompt` 挂载的纯净跨槽位上下文文件。
+    pub fn session_native_context_file(
+        &self,
+        session_id: &str,
+        engine: &str,
+        member: &str,
+    ) -> PathBuf {
+        self.session_native_engine_dir(session_id, engine)
+            .join(format!("context-{member}.md"))
+    }
+
+    /// 供 Agy `PreInvocation` 官方钩子消费的一次性摘要载荷路径。
+    pub fn session_native_agy_hook_file(
+        &self,
+        session_id: &str,
+        member: &str,
+        turn_id: &str,
+    ) -> PathBuf {
+        self.session_native_engine_dir(session_id, "agy")
+            .join(format!("hook-{member}-{turn_id}.json"))
     }
 
     pub fn accounts_dir(&self) -> PathBuf {
@@ -284,5 +390,24 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.starts_with("aperture-"));
         assert_eq!(a.len(), "aperture-".len() + 8);
+    }
+
+    #[test]
+    fn atomic_write_overwrites_cleanly_and_exposes_agy_hook_path() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aperture-paths-atomic-{nanos}"));
+        let file = root.join("nested/session.jsonl");
+
+        atomic_write_text_file(&file, "line1\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "line1\n");
+
+        atomic_write_text_file(&file, "line1\nline2\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "line1\nline2\n");
+
+        let paths = AperturePaths::from_root(&root);
+        let hook_path = paths.session_native_agy_hook_file("s1", "main", "turn-1");
+        assert!(hook_path.ends_with(Path::new("sessions/s1/native/agy/hook-main-turn-1.json")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

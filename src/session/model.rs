@@ -57,10 +57,39 @@ pub struct Member {
     /// 当前最近一次入驻该成员槽位运行的引擎名（如 `pi` / `codex` / `agy`）。
     pub active_engine: Option<String>,
     pub active_profile: Option<String>,
-    /// 记录各家引擎在此成员上的原生会话 ID（例如 `codex -> thr_1`、`pi -> sess_2`），
-    /// 切走后再切回来时可继续用对应引擎原生 `resume`。（放在结构体末尾以符合 TOML 序列化顺序。）
+    /// 按 `engine:profile` 槽位记录各账号/引擎在此成员上的原生会话 ID（例如 `codex:acct-1 -> thr_1`），
+    /// 同号续聊直通原生 `resume`，多账号互不串号。（表字段必须置后以符合 TOML 规则。）
     #[serde(default)]
     pub engine_bindings: BTreeMap<String, String>,
+    /// 记录各 `engine:profile` 槽位已原生同步到的最新对话序号 `transcript.seq`，
+    /// 同槽位续聊零注入；切槽位或切回旧槽位时只补缺失的增量轮次。
+    #[serde(default)]
+    pub slot_synced_seq: BTreeMap<String, u64>,
+}
+
+/// 拼装精确的槽位键（`engine:profile`），彻底隔离同一引擎下多账号的原生会话绑定。
+pub fn slot_binding_key(engine_key: &str, profile_name: &str) -> String {
+    format!("{engine_key}:{profile_name}")
+}
+
+impl Member {
+    /// 查询成员在指定 `engine:profile` 槽位上绑定的原生会话 ID（仅在 `default` 档案兼容旧版单引擎键）。
+    pub fn native_session_for(&self, engine_key: &str, profile_name: &str) -> Option<&str> {
+        let exact_key = slot_binding_key(engine_key, profile_name);
+        if let Some(id) = self.engine_bindings.get(&exact_key) {
+            return Some(id.as_str());
+        }
+        if profile_name == "default" {
+            return self.engine_bindings.get(engine_key).map(String::as_str);
+        }
+        None
+    }
+
+    /// 读取指定 `engine:profile` 槽位已覆盖到的最近对话账本序号 `seq`。
+    pub fn synced_seq_for(&self, engine_key: &str, profile_name: &str) -> u64 {
+        let exact_key = slot_binding_key(engine_key, profile_name);
+        self.slot_synced_seq.get(&exact_key).copied().unwrap_or(0)
+    }
 }
 
 /// 顶层 Aperture 任务会话，持久化存储在 `~/.aperture/sessions/<session_id>/`。
@@ -161,9 +190,19 @@ impl Session {
         Ok(sessions)
     }
 
-    /// 返回当前会话对应的通信白板路径（`board.jsonl`）。
+    /// 返回当前会话预留的白板路径（M1 单人切换不主动创建或暴露）。
     pub fn board_path(&self, paths: &AperturePaths) -> PathBuf {
         paths.session_board_file(&self.session_id)
+    }
+
+    /// 返回当前会话的纯净可见对话账本路径（`transcript.jsonl`）。
+    pub fn transcript_path(&self, paths: &AperturePaths) -> PathBuf {
+        paths.session_transcript_file(&self.session_id)
+    }
+
+    /// 返回当前会话的轨迹看板日志路径（`trace.jsonl`）。
+    pub fn trace_path(&self, paths: &AperturePaths) -> PathBuf {
+        paths.session_trace_file(&self.session_id)
     }
 
     /// 懒创建白板文件：若 `board.jsonl` 尚不存在则创建空文件，已存在时绝不覆盖内容。
@@ -219,6 +258,7 @@ impl Session {
             active_engine: None,
             active_profile: None,
             engine_bindings: BTreeMap::new(),
+            slot_synced_seq: BTreeMap::new(),
         });
 
         if let Err(err) = self.save(paths) {
@@ -241,21 +281,21 @@ impl Session {
         self.members.iter_mut().find(|m| m.name == name)
     }
 
-    /// 为指定成员记录或更新某个引擎对应的原生会话 ID，并持久化到磁盘。
+    /// 为指定成员记录或更新某个引擎/槽位对应的原生会话 ID，并持久化到磁盘。
     pub fn bind_native_session(
         &mut self,
         paths: &AperturePaths,
         member_name: &str,
-        engine_key: &str,
+        binding_key: &str,
         native_id: &str,
     ) -> Result<(), String> {
-        validate_safe_id(engine_key, "engine_key")?;
+        validate_binding_key(binding_key)?;
         let member = self
             .member_mut(member_name)
             .ok_or_else(|| format!("member `{member_name}` not found"))?;
         member
             .engine_bindings
-            .insert(engine_key.to_string(), native_id.to_string());
+            .insert(binding_key.to_string(), native_id.to_string());
         self.save(paths)?;
         Ok(())
     }
@@ -269,17 +309,39 @@ impl Session {
         profile_name: &str,
         native_id: Option<&str>,
     ) -> Result<(), String> {
+        self.record_slot_turn(
+            paths,
+            member_name,
+            engine_key,
+            profile_name,
+            native_id,
+            None,
+        )
+    }
+
+    /// 按 `engine:profile` 槽位记录运行归属、原生会话 ID 与已同步对话序号 `transcript.seq`。
+    pub fn record_slot_turn(
+        &mut self,
+        paths: &AperturePaths,
+        member_name: &str,
+        engine_key: &str,
+        profile_name: &str,
+        native_id: Option<&str>,
+        synced_seq: Option<u64>,
+    ) -> Result<(), String> {
         validate_safe_id(engine_key, "engine_key")?;
         validate_safe_id(profile_name, "profile_name")?;
+        let slot_key = slot_binding_key(engine_key, profile_name);
         let member = self
             .member_mut(member_name)
             .ok_or_else(|| format!("member `{member_name}` not found"))?;
         member.active_engine = Some(engine_key.to_string());
         member.active_profile = Some(profile_name.to_string());
         if let Some(id) = native_id {
-            member
-                .engine_bindings
-                .insert(engine_key.to_string(), id.to_string());
+            member.engine_bindings.insert(slot_key.clone(), id.to_string());
+        }
+        if let Some(seq) = synced_seq {
+            member.slot_synced_seq.insert(slot_key, seq);
         }
         self.save(paths)?;
         Ok(())
@@ -308,6 +370,15 @@ impl Session {
         self.members.remove(pos);
         self.save(paths)?;
         Ok(())
+    }
+}
+
+fn validate_binding_key(key: &str) -> Result<(), String> {
+    if let Some((eng, prof)) = key.split_once(':') {
+        validate_safe_id(eng, "engine_key")?;
+        validate_safe_id(prof, "profile_name")
+    } else {
+        validate_safe_id(key, "engine_key")
     }
 }
 

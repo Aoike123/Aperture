@@ -2,6 +2,7 @@
 
 pub mod engine;
 pub mod infra;
+pub mod projection;
 pub mod session;
 pub mod workspace;
 

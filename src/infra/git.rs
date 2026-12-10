@@ -91,6 +91,26 @@ pub fn is_dirty(repo_dir: &Path) -> Result<bool, String> {
     Ok(!stdout.is_empty())
 }
 
+/// 读取当前工作区简明变更清单（`git status --short`），用于跨引擎交接时感知未提交文件状态。
+pub fn status_short(repo_dir: &Path) -> Result<String, String> {
+    let stdout = run_git_ok(
+        repo_dir,
+        ["status", "--short"],
+        "git status --short failed",
+    )?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// 读取相对 `HEAD` 的改动统计（`git diff --stat HEAD`），供跨引擎交接展示已修改范围。
+pub fn diff_stat(repo_dir: &Path) -> Result<String, String> {
+    let stdout = run_git_ok(
+        repo_dir,
+        ["diff", "--stat", "HEAD"],
+        "git diff --stat HEAD failed",
+    )?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
 /// 生成主工作区相对 `HEAD` 的二进制补丁（覆盖已追踪文件的已暂存与未暂存修改）。
 pub fn diff_head_binary(repo_dir: &Path) -> Result<Vec<u8>, String> {
     run_git_ok(repo_dir, ["diff", "--binary", "HEAD"], "git diff HEAD failed")

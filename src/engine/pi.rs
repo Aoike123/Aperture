@@ -1,49 +1,43 @@
 //! Pi CLI 适配器：以 `--mode json` 驱动干净的 API 协议引擎，
-//! 通过标准输入管道无损传递提示词，逐行解析 JSONL 事件流并由 Job Object 托管整棵进程树。
+//! 通过标准输入管道无损传递提示词，逐行解析 JSONL 事件流并托管整棵进程树。
 
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
 
 use serde_json::Value as JsonValue;
 
 use crate::engine::event::{AgentEvent, RunOptions, TurnResult, TurnStatus};
 use crate::engine::launch::LaunchContext;
+use crate::engine::runner::{
+    ParsedTurn, PreparedCommand, ProcessOutcome, StreamParser, derive_failure_message, json_bool,
+    json_str, json_str_or, json_u64, resolve_cli_binary, run_streaming_command, truncate_chars,
+};
 use crate::engine::switcher::EngineKind;
-use crate::infra::process::{CancelHandle, ManagedChild};
+use crate::infra::paths::write_text_file;
+use crate::infra::process::CancelHandle;
 
-const MAX_STDERR_TAIL_BYTES: usize = 8192;
 const MAX_PREVIEW_CHARS: usize = 200;
 
 /// 解析 `pi` 可执行文件路径：优先按 `PATH` 查找，Windows 下额外兜底 `~/.pi/agent/bin/pi.cmd`。
 pub fn resolve_pi_binary(hint: &Path) -> PathBuf {
-    let raw = hint.to_string_lossy();
-    if hint.is_absolute() || raw.contains('\\') || raw.contains('/') {
-        return hint.to_path_buf();
-    }
-    if let Some(found) = find_in_path(hint) {
-        return found;
-    }
+    let mut fallbacks = Vec::new();
     #[cfg(windows)]
-    if raw.eq_ignore_ascii_case("pi") || raw.eq_ignore_ascii_case("pi.cmd") {
-        if let Some(home) = env::var_os("USERPROFILE") {
-            let candidate = PathBuf::from(home).join(".pi/agent/bin/pi.cmd");
-            if candidate.is_file() {
-                return candidate;
+    {
+        let raw = hint.to_string_lossy();
+        if raw.eq_ignore_ascii_case("pi") || raw.eq_ignore_ascii_case("pi.cmd") {
+            if let Some(home) = env::var_os("USERPROFILE") {
+                fallbacks.push(PathBuf::from(home).join(".pi/agent/bin/pi.cmd"));
             }
         }
     }
-    hint.to_path_buf()
+    resolve_cli_binary(hint, &fallbacks)
 }
 
-fn find_in_path(name: &Path) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    env::split_paths(&path_var)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+/// 返回当前成员在 `pi` 下的跨槽位系统背景文件路径（`sessions/<id>/native/pi/context-<member>.md`）。
+pub fn pi_context_file(ctx: &LaunchContext) -> PathBuf {
+    ctx.native_dir.join(format!("context-{}.md", ctx.member_name))
 }
 
 /// 根据 [`LaunchContext`] 与 [`RunOptions`] 组装 `pi --mode json` 启动命令。
@@ -52,7 +46,9 @@ pub fn build_pi_command(ctx: &LaunchContext, opts: &RunOptions) -> Command {
     let mut cmd = Command::new(binary);
     cmd.args(["--mode", "json"]);
 
-    if let Some(id) = &ctx.native_session_id {
+    if let Some(session_file) = &opts.pi_session_file {
+        cmd.arg("--session").arg(session_file);
+    } else if let Some(id) = &ctx.native_session_id {
         cmd.args(["--session-id", id]);
     }
     if let Some(model) = opts.model_override.as_ref().or(ctx.target.model.as_ref()) {
@@ -60,6 +56,17 @@ pub fn build_pi_command(ctx: &LaunchContext, opts: &RunOptions) -> Command {
     }
     if let Some(thinking) = &opts.thinking_level {
         cmd.args(["--thinking", thinking]);
+    }
+    // 跨槽位提炼背景通过 Pi 原生 `--append-system-prompt` 注入，绝不污染 `stdin` 用户原话。
+    if opts
+        .system_context
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        cmd.arg("--append-system-prompt").arg(pi_context_file(ctx));
+    }
+    for skill in &opts.skill_paths {
+        cmd.arg("--skill").arg(skill);
     }
     if !opts.extra_args.is_empty() {
         cmd.args(&opts.extra_args);
@@ -104,152 +111,92 @@ where
             .map_err(|e| format!("failed to create pi session dir {session_dir}: {e}"))?;
     }
 
-    let mut cmd = build_pi_command(ctx, opts);
-    let mut child = ManagedChild::spawn(&mut cmd)?;
-    let cancel_handle = child.cancel_handle();
-    on_spawn(cancel_handle.clone());
-
-    let mut stdin = child
-        .take_stdin()
-        .ok_or_else(|| "missing piped stdin on pi child".to_string())?;
-    let stdout = child
-        .take_stdout()
-        .ok_or_else(|| "missing piped stdout on pi child".to_string())?;
-    let stderr = child
-        .take_stderr()
-        .ok_or_else(|| "missing piped stderr on pi child".to_string())?;
-
-    // 启动可选超时看门狗线程：到期未结束时直接强杀整个进程树。
-    let timed_out = Arc::new(Mutex::new(false));
-    let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
-    let watchdog = opts.timeout.map(|dur| {
-        let cancel_clone = cancel_handle.clone();
-        let timed_out_clone = Arc::clone(&timed_out);
-        let done_clone = Arc::clone(&done_signal);
-        std::thread::spawn(move || {
-            let (lock, cvar) = &*done_clone;
-            let guard = lock.lock().unwrap();
-            let (guard, wait_res) = cvar.wait_timeout_while(guard, dur, |done| !*done).unwrap();
-            if !*guard && wait_res.timed_out() {
-                if let Ok(mut t) = timed_out_clone.lock() {
-                    *t = true;
-                }
-                cancel_clone.cancel();
-            }
-        })
-    });
-
-    // 通过独立线程把完整提示词写入 stdin 并关闭写入端（EOF），避开 .cmd 参数转义与长度限制。
-    let prompt_bytes = opts.prompt.as_bytes().to_vec();
-    let writer_handle = std::thread::spawn(move || -> Result<(), String> {
-        if !prompt_bytes.is_empty() {
-            stdin
-                .write_all(&prompt_bytes)
-                .map_err(|e| format!("failed writing prompt to pi stdin: {e}"))?;
-        }
-        stdin
-            .flush()
-            .map_err(|e| format!("failed flushing pi stdin: {e}"))?;
-        Ok(())
-    });
-
-    // 持续抽干 stderr 并只保留尾部片段，防止 stderr 缓冲区写满阻塞子进程。
-    let stderr_handle = std::thread::spawn(move || read_stderr_tail(stderr));
-
-    // 按严格 LF（`\n`）逐行消费 stdout 的 JSONL 事件流（遵循 Pi docs/json.md 规范）。
-    let mut state = PiStreamState::default();
-    let mut reader = BufReader::new(stdout);
-    let mut line_buf = Vec::new();
-    loop {
-        line_buf.clear();
-        let read_bytes = reader
-            .read_until(b'\n', &mut line_buf)
-            .map_err(|e| format!("failed reading pi stdout: {e}"))?;
-        if read_bytes == 0 {
-            break;
-        }
-        if line_buf.last() == Some(&b'\n') {
-            line_buf.pop();
-        }
-        if line_buf.last() == Some(&b'\r') {
-            line_buf.pop();
-        }
-        let line = String::from_utf8_lossy(&line_buf);
-        apply_pi_event_line(&mut state, &line, on_event);
-    }
-
-    let status = child.wait()?;
+    let ctx_file = pi_context_file(ctx);
+    if let Some(sys_ctx) = opts
+        .system_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        let (lock, cvar) = &*done_signal;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cvar.notify_all();
-        }
+        write_text_file(&ctx_file, sys_ctx)?;
+    } else if ctx_file.is_file() {
+        let _ = fs::remove_file(&ctx_file);
     }
-    if let Some(handle) = watchdog {
-        let _ = handle.join();
-    }
-    if let Ok(Err(err)) = writer_handle.join() {
-        if state.assistant_error.is_none() && !cancel_handle.is_cancelled() {
-            state.assistant_error = Some(err);
-        }
-    }
-    let stderr_tail = stderr_handle.join().unwrap_or_default();
 
-    let exit_code = status.code();
-    let was_timed_out = timed_out.lock().map(|g| *g).unwrap_or(false);
-    let was_cancelled = cancel_handle.is_cancelled();
-    let turn_status = resolve_turn_status(was_timed_out, was_cancelled, &state, exit_code);
-
-    let final_text = if state.has_authoritative_text {
-        state.authoritative_text
-    } else {
-        state.streamed_text
+    let prepared = PreparedCommand {
+        command: build_pi_command(ctx, opts),
+        stdin_payload: Some(opts.prompt.as_bytes().to_vec()),
     };
-    let error_message = if turn_status == TurnStatus::Failed && state.assistant_error.is_none() {
-        Some(derive_failure_message(exit_code, &stderr_tail))
-    } else {
-        state.assistant_error
-    };
-    let native_session_id = state.native_session_id.or_else(|| ctx.native_session_id.clone());
-
-    on_event(&AgentEvent::TurnCompleted {
-        status: turn_status,
-        final_text: final_text.clone(),
-        native_session_id: native_session_id.clone(),
-        error_message: error_message.clone(),
-    });
-
-    Ok(TurnResult {
-        engine: EngineKind::Pi,
-        status: turn_status,
-        native_session_id,
-        final_text,
-        thinking_text: state.thinking_text,
-        error_message,
-        exit_code,
-        stderr_tail,
-    })
+    run_streaming_command(
+        prepared,
+        opts.timeout,
+        ctx.native_session_id.clone(),
+        PiStreamState::default(),
+        on_spawn,
+        on_event,
+    )
 }
 
-fn read_stderr_tail(mut stderr: impl Read) -> String {
-    let mut collected = Vec::new();
-    let mut chunk = [0u8; 2048];
-    while let Ok(n) = stderr.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-        collected.extend_from_slice(&chunk[..n]);
-        if collected.len() > MAX_STDERR_TAIL_BYTES * 2 {
-            let drain_to = collected.len() - MAX_STDERR_TAIL_BYTES;
-            collected.drain(..drain_to);
-        }
+#[derive(Debug, Default)]
+pub(crate) struct PiStreamState {
+    pub native_session_id: Option<String>,
+    pub thinking_text: String,
+    pub streamed_text: String,
+    pub authoritative_text: String,
+    pub has_authoritative_text: bool,
+    pub stop_reason: Option<String>,
+    pub assistant_error: Option<String>,
+    pub settled_aborted: bool,
+}
+
+impl StreamParser for PiStreamState {
+    fn engine(&self) -> EngineKind {
+        EngineKind::Pi
     }
-    if collected.len() > MAX_STDERR_TAIL_BYTES {
-        let start = collected.len() - MAX_STDERR_TAIL_BYTES;
-        String::from_utf8_lossy(&collected[start..]).into_owned()
-    } else {
-        String::from_utf8_lossy(&collected).into_owned()
+
+    fn on_line(&mut self, line: &str, on_event: &mut dyn FnMut(&AgentEvent)) {
+        apply_pi_event_line(self, line, on_event);
+    }
+
+    fn finish(
+        mut self,
+        outcome: ProcessOutcome,
+        fallback_native_id: Option<String>,
+    ) -> ParsedTurn {
+        if self.assistant_error.is_none() && !outcome.cancelled {
+            if let Some(err) = outcome.writer_error {
+                self.assistant_error = Some(err);
+            }
+        }
+
+        let status = resolve_turn_status(
+            outcome.timed_out,
+            outcome.cancelled,
+            &self,
+            outcome.exit_code,
+        );
+        let final_text = if self.has_authoritative_text {
+            self.authoritative_text
+        } else {
+            self.streamed_text
+        };
+        let error_message = if status == TurnStatus::Failed && self.assistant_error.is_none() {
+            Some(derive_failure_message(
+                EngineKind::Pi,
+                outcome.exit_code,
+                &outcome.stderr_tail,
+            ))
+        } else {
+            self.assistant_error
+        };
+
+        ParsedTurn {
+            status,
+            native_session_id: self.native_session_id.or(fallback_native_id),
+            final_text,
+            thinking_text: self.thinking_text,
+            error_message,
+        }
     }
 }
 
@@ -275,29 +222,6 @@ fn resolve_turn_status(
     TurnStatus::Completed
 }
 
-fn derive_failure_message(exit_code: Option<i32>, stderr_tail: &str) -> String {
-    let trimmed = stderr_tail.trim();
-    if !trimmed.is_empty() {
-        return truncate_chars(trimmed, 500);
-    }
-    match exit_code {
-        Some(code) => format!("pi exited with status {code}"),
-        None => "pi terminated by signal".to_string(),
-    }
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct PiStreamState {
-    pub native_session_id: Option<String>,
-    pub thinking_text: String,
-    pub streamed_text: String,
-    pub authoritative_text: String,
-    pub has_authoritative_text: bool,
-    pub stop_reason: Option<String>,
-    pub assistant_error: Option<String>,
-    pub settled_aborted: bool,
-}
-
 /// 解析单行 `pi --mode json` 记录并更新累计状态，同时向外派发归一化事件。
 pub(crate) fn apply_pi_event_line(
     state: &mut PiStreamState,
@@ -317,13 +241,13 @@ pub(crate) fn apply_pi_event_line(
             return;
         }
     };
-    let Some(event_type) = get_str(&val, "type") else {
+    let Some(event_type) = json_str(&val, "type") else {
         return;
     };
 
     match event_type {
         "session" => {
-            if let Some(id) = get_str(&val, "id") {
+            if let Some(id) = json_str(&val, "id") {
                 state.native_session_id = Some(id.to_string());
                 on_event(&AgentEvent::SessionReady {
                     engine: EngineKind::Pi,
@@ -334,56 +258,46 @@ pub(crate) fn apply_pi_event_line(
         "message_update" => handle_message_update(state, &val, on_event),
         "message_end" => handle_message_end(state, &val, on_event),
         "tool_execution_start" => on_event(&AgentEvent::ToolStart {
-            call_id: str_or(&val, "toolCallId", ""),
-            tool_name: str_or(&val, "toolName", "unknown"),
+            call_id: json_str_or(&val, "toolCallId", ""),
+            tool_name: json_str_or(&val, "toolName", "unknown"),
             args_summary: val
                 .get("args")
                 .map(|a| truncate_chars(&a.to_string(), MAX_PREVIEW_CHARS))
                 .unwrap_or_default(),
         }),
         "tool_execution_update" => on_event(&AgentEvent::ToolUpdate {
-            call_id: str_or(&val, "toolCallId", ""),
-            tool_name: str_or(&val, "toolName", "unknown"),
-            output_preview: val.get("partialResult").map(extract_tool_result_preview).unwrap_or_default(),
+            call_id: json_str_or(&val, "toolCallId", ""),
+            tool_name: json_str_or(&val, "toolName", "unknown"),
+            output_preview: val
+                .get("partialResult")
+                .map(extract_tool_result_preview)
+                .unwrap_or_default(),
         }),
         "tool_execution_end" => on_event(&AgentEvent::ToolEnd {
-            call_id: str_or(&val, "toolCallId", ""),
-            tool_name: str_or(&val, "toolName", "unknown"),
-            is_error: get_bool(&val, "isError").unwrap_or(false),
-            duration_ms: get_u64(&val, "durationMs"),
-            output_preview: val.get("result").map(extract_tool_result_preview).unwrap_or_default(),
+            call_id: json_str_or(&val, "toolCallId", ""),
+            tool_name: json_str_or(&val, "toolName", "unknown"),
+            is_error: json_bool(&val, "isError").unwrap_or(false),
+            duration_ms: json_u64(&val, "durationMs"),
+            output_preview: val
+                .get("result")
+                .map(extract_tool_result_preview)
+                .unwrap_or_default(),
         }),
         "auto_retry_start" => on_event(&AgentEvent::Retry {
-            attempt: get_u64(&val, "attempt").unwrap_or(1),
-            max_attempts: get_u64(&val, "maxAttempts"),
-            message: str_or(&val, "errorMessage", "retrying"),
+            attempt: json_u64(&val, "attempt").unwrap_or(1),
+            max_attempts: json_u64(&val, "maxAttempts"),
+            message: json_str_or(&val, "errorMessage", "retrying"),
         }),
-        "auto_retry_end" if get_bool(&val, "success") == Some(false) => {
-            let message = str_or(&val, "finalError", "auto retry exhausted");
+        "auto_retry_end" if json_bool(&val, "success") == Some(false) => {
+            let message = json_str_or(&val, "finalError", "auto retry exhausted");
             state.assistant_error = Some(message.clone());
             on_event(&AgentEvent::Error { message });
         }
-        "agent_settled" if get_bool(&val, "aborted") == Some(true) => {
+        "agent_settled" if json_bool(&val, "aborted") == Some(true) => {
             state.settled_aborted = true;
         }
         _ => {}
     }
-}
-
-fn get_str<'a>(val: &'a JsonValue, key: &str) -> Option<&'a str> {
-    val.get(key).and_then(JsonValue::as_str)
-}
-
-fn get_bool(val: &JsonValue, key: &str) -> Option<bool> {
-    val.get(key).and_then(JsonValue::as_bool)
-}
-
-fn get_u64(val: &JsonValue, key: &str) -> Option<u64> {
-    val.get(key).and_then(JsonValue::as_u64)
-}
-
-fn str_or(val: &JsonValue, key: &str, fallback: &str) -> String {
-    get_str(val, key).unwrap_or(fallback).to_string()
 }
 
 fn handle_message_update(
@@ -394,23 +308,27 @@ fn handle_message_update(
     let Some(inner) = val.get("assistantMessageEvent") else {
         return;
     };
-    match get_str(inner, "type") {
+    match json_str(inner, "type") {
         Some("thinking_delta") => {
-            if let Some(delta) = get_str(inner, "delta") {
+            if let Some(delta) = json_str(inner, "delta") {
                 state.thinking_text.push_str(delta);
-                on_event(&AgentEvent::ThinkingDelta { text: delta.to_string() });
+                on_event(&AgentEvent::ThinkingDelta {
+                    text: delta.to_string(),
+                });
             }
         }
         Some("text_delta") => {
-            if let Some(delta) = get_str(inner, "delta") {
+            if let Some(delta) = json_str(inner, "delta") {
                 state.streamed_text.push_str(delta);
-                on_event(&AgentEvent::TextDelta { text: delta.to_string() });
+                on_event(&AgentEvent::TextDelta {
+                    text: delta.to_string(),
+                });
             }
         }
         Some("error") => {
-            let message = get_str(inner, "error")
-                .or_else(|| inner.get("error").and_then(|e| get_str(e, "errorMessage")))
-                .or_else(|| get_str(inner, "reason"))
+            let message = json_str(inner, "error")
+                .or_else(|| inner.get("error").and_then(|e| json_str(e, "errorMessage")))
+                .or_else(|| json_str(inner, "reason"))
                 .unwrap_or("provider stream error")
                 .to_string();
             state.assistant_error = Some(message.clone());
@@ -428,20 +346,22 @@ fn handle_message_end(
     let Some(msg) = val.get("message") else {
         return;
     };
-    if get_str(msg, "role") != Some("assistant") {
+    if json_str(msg, "role") != Some("assistant") {
         return;
     }
     if let Some(text) = extract_assistant_text(msg) {
         state.authoritative_text = text;
         state.has_authoritative_text = true;
     }
-    if let Some(reason) = get_str(msg, "stopReason") {
+    if let Some(reason) = json_str(msg, "stopReason") {
         state.stop_reason = Some(reason.to_string());
     }
-    if let Some(err) = get_str(msg, "errorMessage") {
+    if let Some(err) = json_str(msg, "errorMessage") {
         if !err.is_empty() {
             state.assistant_error = Some(err.to_string());
-            on_event(&AgentEvent::Error { message: err.to_string() });
+            on_event(&AgentEvent::Error {
+                message: err.to_string(),
+            });
         }
     } else if state.stop_reason.as_deref() == Some("error") && state.assistant_error.is_none() {
         let message = "assistant finished with stopReason=error".to_string();
@@ -459,8 +379,8 @@ fn extract_assistant_text(msg: &JsonValue) -> Option<String> {
     let mut combined = String::new();
     let mut found = false;
     for block in blocks {
-        if get_str(block, "type") == Some("text") {
-            if let Some(text) = get_str(block, "text") {
+        if json_str(block, "type") == Some("text") {
+            if let Some(text) = json_str(block, "text") {
                 combined.push_str(text);
                 found = true;
             }
@@ -471,23 +391,12 @@ fn extract_assistant_text(msg: &JsonValue) -> Option<String> {
 
 fn extract_tool_result_preview(result: &JsonValue) -> String {
     if let Some(blocks) = result.get("content").and_then(JsonValue::as_array) {
-        let texts: Vec<&str> = blocks.iter().filter_map(|b| get_str(b, "text")).collect();
+        let texts: Vec<&str> = blocks.iter().filter_map(|b| json_str(b, "text")).collect();
         if !texts.is_empty() {
             return truncate_chars(&texts.join("\n"), MAX_PREVIEW_CHARS);
         }
     }
     truncate_chars(&result.to_string(), MAX_PREVIEW_CHARS)
-}
-
-/// 按 Unicode 字符边界安全截断文本，避免截断多字节中文字符造成 panic。
-fn truncate_chars(raw: &str, max_chars: usize) -> String {
-    let mut iter = raw.chars();
-    let prefix: String = iter.by_ref().take(max_chars).collect();
-    if iter.next().is_some() {
-        format!("{prefix}...")
-    } else {
-        prefix
-    }
 }
 
 #[cfg(test)]
@@ -535,5 +444,46 @@ mod tests {
         let mut abort_state = PiStreamState::default();
         apply_pi_event_line(&mut abort_state, r#"{"type":"agent_settled","aborted":true}"#, &mut |_| {});
         assert_eq!(resolve_turn_status(false, false, &abort_state, Some(0)), TurnStatus::Aborted);
+    }
+
+    #[test]
+    fn builds_pi_command_with_native_system_prompt_and_skills() {
+        use crate::engine::switcher::EngineTarget;
+        use crate::session::WorkspaceMode;
+        use std::collections::BTreeMap;
+
+        let ctx = LaunchContext {
+            session_id: "s1".into(), member_name: "main".into(), project_id: "p1".into(),
+            workspace_mode: WorkspaceMode::Inherit, work_dir: PathBuf::from("/repo"),
+            extra_dirs: Vec::new(), lease_id: None,
+            board_path: PathBuf::from("/home/s1/board.jsonl"),
+            native_dir: PathBuf::from("/home/s1/native/pi"),
+            target: EngineTarget {
+                profile_name: "default".into(), engine: EngineKind::Pi,
+                binary_hint: PathBuf::from("/mock/pi"), model: None,
+                isolated_env: BTreeMap::new(),
+            },
+            native_session_id: None, env: BTreeMap::new(),
+        };
+        let cmd = build_pi_command(&ctx, &RunOptions {
+            prompt: "只答复OK".into(),
+            system_context: Some("前序上下文".into()),
+            skill_paths: vec![PathBuf::from("/skills/rust")],
+            ..Default::default()
+        });
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w[0] == "--append-system-prompt" && w[1].contains("context-main.md")));
+        assert!(args.windows(2).any(|w| w == ["--skill", "/skills/rust"]));
+
+        let mut ctx_with_id = ctx.clone();
+        ctx_with_id.native_session_id = Some("old-id".into());
+        let session_cmd = build_pi_command(&ctx_with_id, &RunOptions {
+            prompt: "原生续聊".into(),
+            pi_session_file: Some(PathBuf::from("/home/s1/native/pi/projected.jsonl")),
+            ..Default::default()
+        });
+        let s_args: Vec<String> = session_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(s_args.windows(2).any(|w| w == ["--session", "/home/s1/native/pi/projected.jsonl"]));
+        assert!(!s_args.iter().any(|a| a == "--session-id"));
     }
 }

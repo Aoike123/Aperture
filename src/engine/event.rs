@@ -1,5 +1,6 @@
 //! 统一事件流与执行结果模型：将各家 CLI 的差异化输出归一化为同一组结构化事件。
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -86,8 +87,19 @@ pub enum AgentEvent {
 /// 启动一轮执行所需的调用参数。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
-    /// 用户本轮输入提示词（通过标准输入管道无损传入，不拼进命令行）。
+    /// 用户本轮输入提示词（通过标准输入管道或 `-p=` 原样传入，绝不混入系统模板）。
     pub prompt: String,
+    /// 通过目标引擎官方系统指令通道投递的背景文本（用于显式覆盖或原生 JSONL 失败降级：
+    /// Pi `--append-system-prompt`、Codex `-c developer_instructions`、Claude `--append-system-prompt`）。
+    pub system_context: Option<String>,
+    /// 当 `pi` 需挂载投影生成或增量追加后的 v3 JSONL 会话文件时，显式传入 `--session <文件路径>`。
+    pub pi_session_file: Option<PathBuf>,
+    /// 仅供 `agy` 官方 `PreInvocation` 钩子读取的一次性结构化检查点载荷路径。
+    pub agy_hook_file: Option<PathBuf>,
+    /// 当 `agy` 尚未安装 `agy-bridge` 钩子插件时，仅在接棒首轮透明降级前置的前情摘要（绝不伪造 `AGENTS.md`）。
+    pub agy_prompt_prefix: Option<String>,
+    /// 本轮按需挂载的便携 Skill 路径列表（对应 Pi `--skill` 等原生通道）。
+    pub skill_paths: Vec<PathBuf>,
     /// 可选模型覆盖（优先级高于 Profile 默认配置）。
     pub model_override: Option<String>,
     /// 思考强度等级（如 `off`、`low`、`medium`、`high`、`xhigh`）。

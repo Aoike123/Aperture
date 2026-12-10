@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::infra::git;
-use crate::infra::manifest::Manifest;
 use crate::infra::paths::{
     AperturePaths, normalize_path, now_epoch_secs, strip_verbatim_prefix,
     validate_relative_subpath, validate_safe_id, write_text_file,
@@ -26,7 +27,7 @@ pub struct AllocateOptions {
 }
 
 /// 持久化保存在 `~/.aperture/worktrees/<project_id>/<lease_id>.toml` 中的租约元信息。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeLease {
     pub lease_id: String,
     pub project_id: String,
@@ -34,74 +35,15 @@ pub struct WorktreeLease {
     pub worktree_dir: PathBuf,
     pub base_commit: String,
     pub base_branch: Option<String>,
+    #[serde(default)]
     pub included_dirty: bool,
     /// 本租约挂载过的所有 Junction 相对路径（销毁租约前必须先逐个卸载）。
+    #[serde(default)]
     pub mounted_junctions: Vec<String>,
+    #[serde(default)]
     pub copied_paths: Vec<String>,
+    #[serde(default)]
     pub created_at_epoch_secs: u64,
-}
-
-impl WorktreeLease {
-    fn to_manifest(&self) -> Manifest {
-        let mut m = Manifest::default();
-        m.set_str("lease_id", &self.lease_id);
-        m.set_str("project_id", &self.project_id);
-        m.set_str(
-            "project_root",
-            strip_verbatim_prefix(&self.project_root)
-                .to_string_lossy()
-                .into_owned(),
-        );
-        m.set_str(
-            "worktree_dir",
-            strip_verbatim_prefix(&self.worktree_dir)
-                .to_string_lossy()
-                .into_owned(),
-        );
-        m.set_str("base_commit", &self.base_commit);
-        if let Some(branch) = &self.base_branch {
-            m.set_str("base_branch", branch);
-        }
-        m.set_bool("included_dirty", self.included_dirty);
-        m.set_str_array("mounted_junctions", self.mounted_junctions.clone());
-        m.set_str_array("copied_paths", self.copied_paths.clone());
-        m.set_u64("created_at_epoch_secs", self.created_at_epoch_secs);
-        m
-    }
-
-    fn from_manifest(m: &Manifest) -> Result<Self, String> {
-        let lease_id = m.require_str("lease_id")?;
-        validate_safe_id(&lease_id, "lease_id")?;
-        let project_id = m.require_str("project_id")?;
-        validate_safe_id(&project_id, "project_id")?;
-        let project_root = strip_verbatim_prefix(Path::new(&m.require_str("project_root")?));
-        let worktree_dir = strip_verbatim_prefix(Path::new(&m.require_str("worktree_dir")?));
-        let base_commit = m.require_str("base_commit")?;
-        let base_branch = m.get_str("base_branch").map(ToOwned::to_owned);
-        let included_dirty = m.get_bool("included_dirty").unwrap_or(false);
-        let mounted_junctions = m
-            .get_str_array("mounted_junctions")
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-        let copied_paths = m
-            .get_str_array("copied_paths")
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-        let created_at_epoch_secs = m.get_u64("created_at_epoch_secs").unwrap_or(0);
-
-        Ok(Self {
-            lease_id,
-            project_id,
-            project_root,
-            worktree_dir,
-            base_commit,
-            base_branch,
-            included_dirty,
-            mounted_junctions,
-            copied_paths,
-            created_at_epoch_secs,
-        })
-    }
 }
 
 /// 分配一个继承公共依赖的独立 Worktree 租约；中途若任意一步失败会自动回滚清理。
@@ -164,7 +106,9 @@ pub fn allocate_worktree(
         created_at_epoch_secs: created_at,
     };
 
-    if let Err(err) = write_text_file(&meta_file, &lease.to_manifest().to_toml()) {
+    let toml_text = toml::to_string_pretty(&lease)
+        .map_err(|e| format!("failed to serialize worktree lease {}: {e}", lease.lease_id))?;
+    if let Err(err) = write_text_file(&meta_file, &toml_text) {
         rollback_worktree(&ws.project_root, &lease.worktree_dir, &lease.mounted_junctions);
         return Err(err);
     }
@@ -248,9 +192,13 @@ pub fn load_lease(
     let file = paths.worktree_meta_file(project_id, lease_id);
     let raw = fs::read_to_string(&file)
         .map_err(|e| format!("failed to read worktree lease {}: {e}", file.display()))?;
-    let manifest = Manifest::from_toml(&raw)
+    let mut lease: WorktreeLease = toml::from_str(&raw)
         .map_err(|e| format!("invalid worktree lease {}: {e}", file.display()))?;
-    WorktreeLease::from_manifest(&manifest)
+    validate_safe_id(&lease.lease_id, "lease_id")?;
+    validate_safe_id(&lease.project_id, "project_id")?;
+    lease.project_root = strip_verbatim_prefix(&lease.project_root);
+    lease.worktree_dir = strip_verbatim_prefix(&lease.worktree_dir);
+    Ok(lease)
 }
 
 /// 列出指定项目当前所有活跃的 Worktree 租约。

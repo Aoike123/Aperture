@@ -2,10 +2,13 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::engine::switcher::EngineKind;
 
 /// 单轮执行的最终结束状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
     /// 正常完成。
     Completed,
@@ -29,7 +32,8 @@ impl TurnStatus {
 }
 
 /// 引擎无关的归一化实时事件流（供终端打印、后续 HTTP SSE 与日志共用）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     /// 底层 CLI 已初始化并返回可用于续聊的原生会话 ID。
     SessionReady {
@@ -95,7 +99,7 @@ pub struct RunOptions {
 }
 
 /// 单轮执行的最终汇总返回结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnResult {
     pub engine: EngineKind,
     pub status: TurnStatus,

@@ -3,10 +3,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::infra::paths::{AperturePaths, strip_verbatim_prefix};
 
 /// 首期支持的三家 CLI 引擎（Claude / DSH 留待后续扩展）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EngineKind {
     Pi,
     Codex,
@@ -51,7 +54,7 @@ impl EngineKind {
 }
 
 /// 单个命名引擎档案（默认档案名为 `default`，多账号池时可命名为 `deepseek`、`pool-1` 等）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineProfile {
     pub name: String,
     pub engine: EngineKind,
@@ -59,12 +62,14 @@ pub struct EngineProfile {
     pub model: Option<String>,
     /// 为 `false` 时复用本机默认账号凭据（不生成多余的 `accounts/` 目录）；
     /// 为 `true` 时覆盖 `PI_CODING_AGENT_DIR` / `CODEX_HOME` 做彻底号池隔离。
+    #[serde(default)]
     pub isolated_home: bool,
+    #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
 }
 
 /// 会话/运行时向 [`EngineSwitcher::select`] 发起的选路请求。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteRequest {
     pub preferred_engine: Option<EngineKind>,
     pub preferred_profile: Option<String>,
@@ -73,7 +78,7 @@ pub struct RouteRequest {
 }
 
 /// 切换者为单轮调用解析出的目标引擎与独立隔离环境。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineTarget {
     pub profile_name: String,
     pub engine: EngineKind,

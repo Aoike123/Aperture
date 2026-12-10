@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 
+use serde_json::Value as JsonValue;
+
 use crate::engine::event::{AgentEvent, RunOptions, TurnResult, TurnStatus};
 use crate::engine::launch::LaunchContext;
 use crate::engine::switcher::EngineKind;
-use crate::infra::json::{JsonValue, parse_json};
 use crate::infra::process::{CancelHandle, ManagedChild};
 
 const MAX_STDERR_TAIL_BYTES: usize = 8192;
@@ -307,7 +308,7 @@ pub(crate) fn apply_pi_event_line(
     if trimmed.is_empty() {
         return;
     }
-    let val = match parse_json(trimmed) {
+    let val = match serde_json::from_str::<JsonValue>(trimmed) {
         Ok(v) => v,
         Err(err) => {
             on_event(&AgentEvent::Warning {
@@ -316,13 +317,13 @@ pub(crate) fn apply_pi_event_line(
             return;
         }
     };
-    let Some(event_type) = val.get_str("type") else {
+    let Some(event_type) = get_str(&val, "type") else {
         return;
     };
 
     match event_type {
         "session" => {
-            if let Some(id) = val.get_str("id") {
+            if let Some(id) = get_str(&val, "id") {
                 state.native_session_id = Some(id.to_string());
                 on_event(&AgentEvent::SessionReady {
                     engine: EngineKind::Pi,
@@ -337,7 +338,7 @@ pub(crate) fn apply_pi_event_line(
             tool_name: str_or(&val, "toolName", "unknown"),
             args_summary: val
                 .get("args")
-                .map(|a| truncate_chars(&a.to_compact_string(), MAX_PREVIEW_CHARS))
+                .map(|a| truncate_chars(&a.to_string(), MAX_PREVIEW_CHARS))
                 .unwrap_or_default(),
         }),
         "tool_execution_update" => on_event(&AgentEvent::ToolUpdate {
@@ -348,29 +349,41 @@ pub(crate) fn apply_pi_event_line(
         "tool_execution_end" => on_event(&AgentEvent::ToolEnd {
             call_id: str_or(&val, "toolCallId", ""),
             tool_name: str_or(&val, "toolName", "unknown"),
-            is_error: val.get_bool("isError").unwrap_or(false),
-            duration_ms: val.get_u64("durationMs"),
+            is_error: get_bool(&val, "isError").unwrap_or(false),
+            duration_ms: get_u64(&val, "durationMs"),
             output_preview: val.get("result").map(extract_tool_result_preview).unwrap_or_default(),
         }),
         "auto_retry_start" => on_event(&AgentEvent::Retry {
-            attempt: val.get_u64("attempt").unwrap_or(1),
-            max_attempts: val.get_u64("maxAttempts"),
+            attempt: get_u64(&val, "attempt").unwrap_or(1),
+            max_attempts: get_u64(&val, "maxAttempts"),
             message: str_or(&val, "errorMessage", "retrying"),
         }),
-        "auto_retry_end" if val.get_bool("success") == Some(false) => {
+        "auto_retry_end" if get_bool(&val, "success") == Some(false) => {
             let message = str_or(&val, "finalError", "auto retry exhausted");
             state.assistant_error = Some(message.clone());
             on_event(&AgentEvent::Error { message });
         }
-        "agent_settled" if val.get_bool("aborted") == Some(true) => {
+        "agent_settled" if get_bool(&val, "aborted") == Some(true) => {
             state.settled_aborted = true;
         }
         _ => {}
     }
 }
 
+fn get_str<'a>(val: &'a JsonValue, key: &str) -> Option<&'a str> {
+    val.get(key).and_then(JsonValue::as_str)
+}
+
+fn get_bool(val: &JsonValue, key: &str) -> Option<bool> {
+    val.get(key).and_then(JsonValue::as_bool)
+}
+
+fn get_u64(val: &JsonValue, key: &str) -> Option<u64> {
+    val.get(key).and_then(JsonValue::as_u64)
+}
+
 fn str_or(val: &JsonValue, key: &str, fallback: &str) -> String {
-    val.get_str(key).unwrap_or(fallback).to_string()
+    get_str(val, key).unwrap_or(fallback).to_string()
 }
 
 fn handle_message_update(
@@ -381,24 +394,23 @@ fn handle_message_update(
     let Some(inner) = val.get("assistantMessageEvent") else {
         return;
     };
-    match inner.get_str("type") {
+    match get_str(inner, "type") {
         Some("thinking_delta") => {
-            if let Some(delta) = inner.get_str("delta") {
+            if let Some(delta) = get_str(inner, "delta") {
                 state.thinking_text.push_str(delta);
                 on_event(&AgentEvent::ThinkingDelta { text: delta.to_string() });
             }
         }
         Some("text_delta") => {
-            if let Some(delta) = inner.get_str("delta") {
+            if let Some(delta) = get_str(inner, "delta") {
                 state.streamed_text.push_str(delta);
                 on_event(&AgentEvent::TextDelta { text: delta.to_string() });
             }
         }
         Some("error") => {
-            let message = inner
-                .get_str("error")
-                .or_else(|| inner.get("error").and_then(|e| e.get_str("errorMessage")))
-                .or_else(|| inner.get_str("reason"))
+            let message = get_str(inner, "error")
+                .or_else(|| inner.get("error").and_then(|e| get_str(e, "errorMessage")))
+                .or_else(|| get_str(inner, "reason"))
                 .unwrap_or("provider stream error")
                 .to_string();
             state.assistant_error = Some(message.clone());
@@ -416,17 +428,17 @@ fn handle_message_end(
     let Some(msg) = val.get("message") else {
         return;
     };
-    if msg.get_str("role") != Some("assistant") {
+    if get_str(msg, "role") != Some("assistant") {
         return;
     }
     if let Some(text) = extract_assistant_text(msg) {
         state.authoritative_text = text;
         state.has_authoritative_text = true;
     }
-    if let Some(reason) = msg.get_str("stopReason") {
+    if let Some(reason) = get_str(msg, "stopReason") {
         state.stop_reason = Some(reason.to_string());
     }
-    if let Some(err) = msg.get_str("errorMessage") {
+    if let Some(err) = get_str(msg, "errorMessage") {
         if !err.is_empty() {
             state.assistant_error = Some(err.to_string());
             on_event(&AgentEvent::Error { message: err.to_string() });
@@ -447,8 +459,8 @@ fn extract_assistant_text(msg: &JsonValue) -> Option<String> {
     let mut combined = String::new();
     let mut found = false;
     for block in blocks {
-        if block.get_str("type") == Some("text") {
-            if let Some(text) = block.get_str("text") {
+        if get_str(block, "type") == Some("text") {
+            if let Some(text) = get_str(block, "text") {
                 combined.push_str(text);
                 found = true;
             }
@@ -459,12 +471,12 @@ fn extract_assistant_text(msg: &JsonValue) -> Option<String> {
 
 fn extract_tool_result_preview(result: &JsonValue) -> String {
     if let Some(blocks) = result.get("content").and_then(JsonValue::as_array) {
-        let texts: Vec<&str> = blocks.iter().filter_map(|b| b.get_str("text")).collect();
+        let texts: Vec<&str> = blocks.iter().filter_map(|b| get_str(b, "text")).collect();
         if !texts.is_empty() {
             return truncate_chars(&texts.join("\n"), MAX_PREVIEW_CHARS);
         }
     }
-    truncate_chars(&result.to_compact_string(), MAX_PREVIEW_CHARS)
+    truncate_chars(&result.to_string(), MAX_PREVIEW_CHARS)
 }
 
 /// 按 Unicode 字符边界安全截断文本，避免截断多字节中文字符造成 panic。

@@ -4,15 +4,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::infra::git;
-use crate::infra::manifest::{Manifest, Value};
 use crate::infra::paths::{
     AperturePaths, compute_project_id, normalize_path, strip_verbatim_prefix,
     validate_relative_subpath, validate_safe_id, write_text_file,
 };
 
 /// 主工作区存在未提交改动时，新分配 Worktree 的默认基线策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DirtyPolicy {
     /// 默认从干净的 `HEAD` 拉取新 Worktree（需要时再通过参数显式带入脏区）。
     #[default]
@@ -21,34 +23,21 @@ pub enum DirtyPolicy {
     IncludeDirty,
 }
 
-impl DirtyPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CleanHead => "clean_head",
-            Self::IncludeDirty => "include_dirty",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "clean_head" => Ok(Self::CleanHead),
-            "include_dirty" => Ok(Self::IncludeDirty),
-            other => Err(format!("unknown dirty policy `{other}`")),
-        }
-    }
-}
-
 /// 每个会话与 CLI 引擎共同继承的依赖与环境变量规范。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InheritanceSpec {
     /// 以 Windows Junction（或 Unix 软链）零拷贝复用的大依赖目录，如 `node_modules`、`.venv`。
+    #[serde(default)]
     pub junction_dirs: Vec<String>,
     /// 以独立副本形式拷贝进 Worktree 的小配置文件，如 `.env`、`.env.local`。
+    #[serde(default)]
     pub copy_paths: Vec<String>,
-    /// 注入给子进程的公共环境变量（例如共享 Rust 编译缓存 `CARGO_TARGET_DIR`）。
-    pub shared_env: BTreeMap<String, String>,
     /// 未显式传参时默认使用的脏工作区处理策略。
+    #[serde(default)]
     pub default_dirty_policy: DirtyPolicy,
+    /// 注入给子进程的公共环境变量（例如共享 Rust 编译缓存 `CARGO_TARGET_DIR`）。
+    #[serde(default)]
+    pub shared_env: BTreeMap<String, String>,
 }
 
 impl InheritanceSpec {
@@ -65,8 +54,8 @@ impl InheritanceSpec {
         Self {
             junction_dirs: vec!["node_modules".to_string(), ".venv".to_string()],
             copy_paths: vec![".env".to_string(), ".env.local".to_string()],
-            shared_env,
             default_dirty_policy: DirtyPolicy::CleanHead,
+            shared_env,
         }
     }
 
@@ -91,6 +80,23 @@ pub struct SharedWorkspace {
     /// 可选附加工作目录数组（例如多仓重构时的关联后端/公共库目录，默认空 `[]`）。
     pub extra_dirs: Vec<PathBuf>,
     pub inheritance: InheritanceSpec,
+}
+
+/// 扁平化 TOML 落盘视图：标量与数组置前、`[shared_env]` 表置后，保持文件格式整洁可读。
+#[derive(Serialize, Deserialize)]
+struct WorkspaceDoc {
+    project_id: String,
+    project_root: PathBuf,
+    #[serde(default)]
+    extra_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    junction_dirs: Vec<String>,
+    #[serde(default)]
+    copy_paths: Vec<String>,
+    #[serde(default)]
+    default_dirty_policy: DirtyPolicy,
+    #[serde(default)]
+    shared_env: BTreeMap<String, String>,
 }
 
 impl SharedWorkspace {
@@ -139,8 +145,19 @@ impl SharedWorkspace {
     pub fn save(&self, paths: &AperturePaths) -> Result<PathBuf, String> {
         validate_safe_id(&self.project_id, "project_id")?;
         self.inheritance.validate()?;
+        let doc = WorkspaceDoc {
+            project_id: self.project_id.clone(),
+            project_root: normalize_path(&self.project_root),
+            extra_dirs: self.extra_dirs.iter().map(|p| normalize_path(p)).collect(),
+            junction_dirs: self.inheritance.junction_dirs.clone(),
+            copy_paths: self.inheritance.copy_paths.clone(),
+            default_dirty_policy: self.inheritance.default_dirty_policy,
+            shared_env: self.inheritance.shared_env.clone(),
+        };
+        let toml_text = toml::to_string_pretty(&doc)
+            .map_err(|e| format!("failed to serialize workspace {}: {e}", self.project_id))?;
         let file = paths.workspace_file(&self.project_id);
-        write_text_file(&file, &self.to_manifest().to_toml())?;
+        write_text_file(&file, &toml_text)?;
         Ok(file)
     }
 
@@ -150,82 +167,22 @@ impl SharedWorkspace {
         let file = paths.workspace_file(project_id);
         let raw = fs::read_to_string(&file)
             .map_err(|e| format!("failed to read workspace {}: {e}", file.display()))?;
-        let manifest = Manifest::from_toml(&raw)
+        let doc: WorkspaceDoc = toml::from_str(&raw)
             .map_err(|e| format!("invalid workspace manifest {}: {e}", file.display()))?;
-        Self::from_manifest(&manifest)
-    }
-
-    fn to_manifest(&self) -> Manifest {
-        let mut m = Manifest::default();
-        m.set_str("project_id", &self.project_id);
-        m.set_str(
-            "project_root",
-            normalize_path(&self.project_root)
-                .to_string_lossy()
-                .into_owned(),
-        );
-        m.set_str_array(
-            "extra_dirs",
-            self.extra_dirs
-                .iter()
-                .map(|p| normalize_path(p).to_string_lossy().into_owned())
-                .collect(),
-        );
-        m.set_str_array("junction_dirs", self.inheritance.junction_dirs.clone());
-        m.set_str_array("copy_paths", self.inheritance.copy_paths.clone());
-        m.set_str(
-            "default_dirty_policy",
-            self.inheritance.default_dirty_policy.as_str(),
-        );
-        for (k, v) in &self.inheritance.shared_env {
-            m.set_section_str("shared_env", k, v);
-        }
-        m
-    }
-
-    fn from_manifest(m: &Manifest) -> Result<Self, String> {
-        let project_id = m.require_str("project_id")?;
-        validate_safe_id(&project_id, "project_id")?;
-        let project_root = normalize_path(Path::new(&m.require_str("project_root")?));
-        let extra_dirs = m
-            .get_str_array("extra_dirs")
-            .map(|arr| {
-                arr.iter()
-                    .map(|s| strip_verbatim_prefix(Path::new(s)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let junction_dirs = m
-            .get_str_array("junction_dirs")
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-        let copy_paths = m
-            .get_str_array("copy_paths")
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-        let default_dirty_policy = match m.get_str("default_dirty_policy") {
-            Some(raw) => DirtyPolicy::parse(raw)?,
-            None => DirtyPolicy::CleanHead,
-        };
-
-        let mut shared_env = BTreeMap::new();
-        if let Some(table) = m.section("shared_env") {
-            for (k, v) in table {
-                if let Value::Str(s) = v {
-                    shared_env.insert(k.clone(), s.clone());
-                }
-            }
-        }
-
+        validate_safe_id(&doc.project_id, "project_id")?;
         let ws = Self {
-            project_id,
-            project_root,
-            extra_dirs,
+            project_id: doc.project_id,
+            project_root: normalize_path(&doc.project_root),
+            extra_dirs: doc
+                .extra_dirs
+                .into_iter()
+                .map(|p| strip_verbatim_prefix(&p))
+                .collect(),
             inheritance: InheritanceSpec {
-                junction_dirs,
-                copy_paths,
-                shared_env,
-                default_dirty_policy,
+                junction_dirs: doc.junction_dirs,
+                copy_paths: doc.copy_paths,
+                default_dirty_policy: doc.default_dirty_policy,
+                shared_env: doc.shared_env,
             },
         };
         ws.inheritance.validate()?;

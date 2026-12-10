@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::infra::manifest::{Manifest, Value};
+use serde::{Deserialize, Serialize};
+
 use crate::infra::paths::{
     AperturePaths, normalize_path, now_epoch_secs, strip_verbatim_prefix, validate_safe_id,
     write_text_file,
@@ -17,7 +18,8 @@ use crate::workspace::worktree::{self, AllocateOptions};
 static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 成员的工作空间档位（对齐 `/swarm` 的 `inherit` 与 `share` 分档）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkspaceMode {
     /// 直接共用主工作区目录（适合调研、代码审阅或单用主线）。
     #[default]
@@ -47,7 +49,7 @@ impl WorkspaceMode {
 
 /// 会话内的一个成员槽位：持有固定的物理场地（直连主仓或独占 Worktree），
 /// 不写死绑定某一家 CLI，由 `EngineSwitcher` 按轮次动态切换上场引擎。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub name: String,
     pub workspace_mode: WorkspaceMode,
@@ -56,17 +58,20 @@ pub struct Member {
     pub active_engine: Option<String>,
     pub active_profile: Option<String>,
     /// 记录各家引擎在此成员上的原生会话 ID（例如 `codex -> thr_1`、`pi -> sess_2`），
-    /// 切走后再切回来时可继续用对应引擎原生 `resume`。
+    /// 切走后再切回来时可继续用对应引擎原生 `resume`。（放在结构体末尾以符合 TOML 序列化顺序。）
+    #[serde(default)]
     pub engine_bindings: BTreeMap<String, String>,
 }
 
 /// 顶层 Aperture 任务会话，持久化存储在 `~/.aperture/sessions/<session_id>/`。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub session_id: String,
     pub project_id: String,
     pub project_root: PathBuf,
+    #[serde(default)]
     pub created_at_epoch_secs: u64,
+    #[serde(default)]
     pub members: Vec<Member>,
 }
 
@@ -109,16 +114,24 @@ impl Session {
         let file = paths.session_file(session_id);
         let raw = fs::read_to_string(&file)
             .map_err(|e| format!("failed to read session {}: {e}", file.display()))?;
-        let manifest = Manifest::from_toml(&raw)
+        let mut session: Self = toml::from_str(&raw)
             .map_err(|e| format!("invalid session manifest {}: {e}", file.display()))?;
-        Self::from_manifest(&manifest)
+        validate_safe_id(&session.session_id, "session_id")?;
+        validate_safe_id(&session.project_id, "project_id")?;
+        session.project_root = strip_verbatim_prefix(&session.project_root);
+        for member in &session.members {
+            validate_safe_id(&member.name, "member")?;
+        }
+        Ok(session)
     }
 
     /// 将当前会话状态保存到 `~/.aperture/sessions/<session_id>/session.toml`。
     pub fn save(&self, paths: &AperturePaths) -> Result<PathBuf, String> {
         validate_safe_id(&self.session_id, "session_id")?;
+        let toml_text = toml::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize session {}: {e}", self.session_id))?;
         let file = paths.session_file(&self.session_id);
-        write_text_file(&file, &self.to_manifest().to_toml())?;
+        write_text_file(&file, &toml_text)?;
         Ok(file)
     }
 
@@ -295,107 +308,6 @@ impl Session {
         self.members.remove(pos);
         self.save(paths)?;
         Ok(())
-    }
-
-    fn to_manifest(&self) -> Manifest {
-        let mut m = Manifest::default();
-        m.set_str("session_id", &self.session_id);
-        m.set_str("project_id", &self.project_id);
-        m.set_str(
-            "project_root",
-            strip_verbatim_prefix(&self.project_root)
-                .to_string_lossy()
-                .into_owned(),
-        );
-        m.set_u64("created_at_epoch_secs", self.created_at_epoch_secs);
-        m.set_str_array(
-            "members",
-            self.members.iter().map(|mem| mem.name.clone()).collect(),
-        );
-
-        for mem in &self.members {
-            let sec = format!("member.{}", mem.name);
-            m.set_section_str(&sec, "workspace_mode", mem.workspace_mode.as_str());
-            if let Some(lease) = &mem.lease_id {
-                m.set_section_str(&sec, "lease_id", lease);
-            }
-            if let Some(engine) = &mem.active_engine {
-                m.set_section_str(&sec, "active_engine", engine);
-            }
-            if let Some(profile) = &mem.active_profile {
-                m.set_section_str(&sec, "active_profile", profile);
-            }
-            if !mem.engine_bindings.is_empty() {
-                let bind_sec = format!("binding.{}", mem.name);
-                for (engine, native_id) in &mem.engine_bindings {
-                    m.set_section_str(&bind_sec, engine, native_id);
-                }
-            }
-        }
-        m
-    }
-
-    fn from_manifest(m: &Manifest) -> Result<Self, String> {
-        let session_id = m.require_str("session_id")?;
-        validate_safe_id(&session_id, "session_id")?;
-        let project_id = m.require_str("project_id")?;
-        validate_safe_id(&project_id, "project_id")?;
-        let project_root = strip_verbatim_prefix(Path::new(&m.require_str("project_root")?));
-        let created_at_epoch_secs = m.get_u64("created_at_epoch_secs").unwrap_or(0);
-        let member_names = m
-            .get_str_array("members")
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-
-        let mut members = Vec::with_capacity(member_names.len());
-        for name in member_names {
-            validate_safe_id(&name, "member")?;
-            let sec = m
-                .section(&format!("member.{name}"))
-                .ok_or_else(|| format!("missing [member.{name}] section"))?;
-            let mode_raw = match sec.get("workspace_mode") {
-                Some(Value::Str(s)) => s.as_str(),
-                _ => return Err(format!("missing workspace_mode in [member.{name}]")),
-            };
-            let lease_id = match sec.get("lease_id") {
-                Some(Value::Str(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let active_engine = match sec.get("active_engine") {
-                Some(Value::Str(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let active_profile = match sec.get("active_profile") {
-                Some(Value::Str(s)) => Some(s.clone()),
-                _ => None,
-            };
-
-            let mut engine_bindings = BTreeMap::new();
-            if let Some(bind_sec) = m.section(&format!("binding.{name}")) {
-                for (k, v) in bind_sec {
-                    if let Value::Str(s) = v {
-                        engine_bindings.insert(k.clone(), s.clone());
-                    }
-                }
-            }
-
-            members.push(Member {
-                name,
-                workspace_mode: WorkspaceMode::parse(mode_raw)?,
-                lease_id,
-                active_engine,
-                active_profile,
-                engine_bindings,
-            });
-        }
-
-        Ok(Self {
-            session_id,
-            project_id,
-            project_root,
-            created_at_epoch_secs,
-            members,
-        })
     }
 }
 

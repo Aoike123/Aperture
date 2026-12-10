@@ -1,0 +1,13 @@
+[package]
+name = "aperture"
+version = "0.1.0"
+edition = "2024"
+description = "Thin-core multi-engine Agent workbench"
+
+[lib]
+name = "aperture_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aperture"
+path = "src/main.rs"

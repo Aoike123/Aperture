@@ -45,22 +45,26 @@
 
 ## 4. 从零逐步搭建路线（M0 → M4）
 
-### M0 — 单引擎原生跑通（验证极薄底座）
+### M0 — 地基底座与单引擎原生跑通（验证极薄底座）
 
-- **窄目标**：证明 Rust 底座能够无损托管一个原生 CLI 引擎，体验不输直接在终端裸跑。
+- **窄目标**：先落定引擎无关的「场地 + 人手槽位 + 场次」物理地基，再证明 Rust 底座能够无损托管一个原生 CLI 引擎，体验不输直接在终端裸跑。
 - **最小模块清单**：
-  - 单一 Rust crate（`aperture-core` + `bin/aperture` 极薄命令行入口）。
-  - 接入 1 个原生 CLI（优先 `pi` 或 `codex`，推荐先以 `pi` 验证干净的 JSON/RPC 协议与原生工具链）：环境变量与独立目录注入、JSONL / RPC 流式解析、Windows Job Object（`KILL_ON_JOB_CLOSE`）托管整棵进程树（覆盖 `.cmd` 封装链如 `pi.cmd` -> 子运行时进程，确保强杀取消后系统无残留孤儿进程）、`session_id` / `thread_id` 原生续聊。
+  - **M0a 物理地基（先于模型适配器落盘）**：
+    - 单一 Rust crate（`aperture-core` + `bin/aperture` 极薄命令行入口，零外部依赖）。
+    - **`SharedWorkspace` + `WorktreeLease`**：项目级公共继承基座（Windows Junction 零拷贝复用 `node_modules`/`.venv`、独立拷贝 `.env`/`.env.local`、共享 `CARGO_TARGET_DIR`）+ 默认 `--detach` 独占 Worktree 分配（可选 `--include-dirty` 脏工作区快照）与先卸载 Junction 再销毁租约的安全清理。
+    - **`Session` / `Member` / `EngineSwitcher` / `LaunchContext`**：会话级懒创建 `board.jsonl` 通信白板槽位、`Member` 多引擎原生 `session_id` 映射表、位于 `Member` 与适配器之间的 `EngineSwitcher` 切换预留接口，以及统一启动契约 `LaunchContext`。
+  - **M0b 单引擎托管与进程树取消**：
+    - 在 `LaunchContext` 之上接入 1 个原生 CLI（优先 `pi` 或 `codex`，推荐先以 `pi -p --mode json` 验证）：环境变量与独立目录注入、JSONL 流式解析、Windows Job Object（`KILL_ON_JOB_CLOSE`）托管整棵进程树（覆盖 `.cmd` 封装链如 `pi.cmd` -> 子运行时进程，确保强杀取消后系统无残留孤儿进程）、`session_id` / `thread_id` 原生续聊。
 - **硬验收标准**：
-  - `aperture run` 启动单引擎完成一次真实代码修改；中途 `Ctrl+C` 或超时取消后系统无残留孤儿进程；再次带会话 ID 续聊可继承完整上下文。
-- **本阶段明确不做**：不做 GUI、不做多引擎抽象、不做数据库、不做 Worktree、不做白板。
+  - 地基端到端测试验证 Worktree 分配/安全回收（主仓依赖零误删）、干净 `HEAD` 与 `--include-dirty`、同 Worktree 多引擎切换保活；随后 `aperture run` 启动单引擎完成真实代码修改，`Ctrl+C` 或超时取消零孤儿进程且可原生续聊。
+- **本阶段明确不做**：不做 GUI、不做多引擎并发派单、不做数据库、不做自动轮询门禁。
 
 ### M1 — 多 CLI 轮换框架与原生壳成立（首要核心里程碑）
 
-- **窄目标**：打通多 CLI 轮换框架与多引擎平权接入，在保证单引擎独立使用时获得完整原生自由度的前提下，实现干净隔离、热切换与可观测输出。
+- **窄目标**：基于 M0 的 `EngineSwitcher` 与 `LaunchContext` 地基，打通多 CLI 轮换框架与多引擎平权接入，在保证单引擎独立使用时获得完整原生自由度的前提下，实现干净隔离、热切换与可观测输出。
 - **最小模块清单**：
   - 抽象极简 `EngineAdapter` trait，首期平权接入 **`pi`（作为干净的 API 协议接入引擎）**、**`codex`**、**`agy`（Antigravity CLI）**；**Claude / DSH** 预留为后续可插拔适配器，待账号就绪后零侵入接入。
-  - **多 CLI 轮换与独立自由度保障**：支持在 `pi` / `codex` / `agy`（以及 `pi` 内部多 API Provider/模型）之间显式指定、轻量轮换与失败降级；同时保证单引擎独立使用时原生工具链、Prompt 语义与 CLI 参数完整透传，绝不阉割或锁死能力。
+  - **多 CLI 轮换与独立自由度保障**：将 `EngineSwitcher` 从静态选择扩展为在 `pi` / `codex` / `agy`（以及 `pi` 内部多 API Provider/模型）之间的轻量轮换与失败降级，确保切换引擎时原地复用同一 `WorktreeLease` 并通过同会话 `board.jsonl` 交接；同时保证单引擎独立使用时原生工具链、Prompt 语义与 CLI 参数完整透传，绝不阉割或锁死能力。
   - 独立 `HOME` / 配置目录 / 凭据隔离与参数透传，保证各引擎原生工具链完整保留。
   - 统一事件流模型（思考增量、文本增量、工具调用、命令行输出、状态结束/错误）。
   - 极薄本地 HTTP + SSE 服务（10–15 个粗粒度接口）与最小可用交互壳，支持同工作区下热切引擎与会话切换/恢复。
@@ -68,12 +72,12 @@
   - 在同一业务仓库中分别使用 `pi`、`codex`、`agy` 跑通带思考链与工具调用的多轮任务，验证单引擎独立跑通与多 CLI 无缝轮换；切换引擎或重启服务后可从 `~/.aperture/` 无损恢复历史会话。
 - **本阶段明确不做**：不做多智能体自动派单、不做 Worktree 并发、不做复杂配置表单与门禁。
 
-### M2 — 算力经济账本与 Worktree 物理交接
+### M2 — 算力经济账本与 Worktree 预检合流
 
-- **窄目标**：把「什么时候用哪家便宜够用模型」与「并行修改绝不互相踩踏」做成确定性程序能力，不靠提示词赌模型自觉。
+- **窄目标**：把「什么时候用哪家便宜够用模型」与「并行修改回流主仓绝不互相踩踏」做成确定性程序能力，不靠提示词赌模型自觉。
 - **最小模块清单**：
-  - **算力经济账本**：读取各引擎账号配额与消耗速率（优先覆盖 `pi` 多 Provider API 配置/密钥池、`codex` 多账号池与 `agy usage` 配额状态，识别 0 账号与高峰 2x、不可用时程序级自动降级/轮换；后续账号就绪后可扩展接入 DSH / Claude 池）。
-  - **Worktree 物理隔离**：自动为并行写任务创建独立 Git Worktree，附带脏工作区基线快照、Windows Junction 目录映射（`node_modules` 等大依赖秒级复用）、`allowed_paths` 事后越界核验与预检合流。
+  - **算力经济账本（接入 `EngineSwitcher`）**：读取各引擎账号配额与消耗速率（优先覆盖 `pi` 多 Provider API 配置/密钥池、`codex` 多账号池与 `agy usage` 配额状态，识别 0 账号与高峰 2x、不可用时程序级自动降级/轮换；后续账号就绪后可扩展接入 DSH / Claude 池）。
+  - **Worktree 越界校验与预检合流**：在 M0 `WorktreeLease` 物理隔离之上，补齐 `allowed_paths` 事后越界核验、冲突预检与安全合流回主工作区。
 - **硬验收标准**：
   - 主账号配额耗尽或未配置时自动按策略切换备选池/引擎；两个独立改动在各自 Worktree 并发执行后，经预检合流无冲突回到主工作区，越界修改被程序精确拦截并给出清晰报告。
 - **本阶段明确不做**：不把算力选型与路径边界写成大段强制说教规则注入模型上下文。
@@ -132,12 +136,16 @@
 
 ```text
 ~/.aperture/
-  config.toml      # 引擎路径、默认算力策略、安全与超时参数
-  accounts/        # 各引擎多账号/号池状态与隔离 HOME
-  sessions/        # 会话索引、事件流记录、引擎 native session_id 映射
-  boards/          # 各协作波次的持久化白板追加日志 (#seq)
-  worktrees/       # 按项目哈希隔离的 Git Worktree 与脏区基线快照
-  skills/          # 单份独立专业 Skill（纯 Markdown，按会话按需挂载）
+  config.toml                          # 引擎路径、默认算力策略、安全与超时参数
+  workspaces/<project_id>.toml         # 项目级 SharedWorkspace 公共继承规则
+  accounts/<engine>/<profile>/         # 各引擎多账号/号池状态与隔离 HOME
+  sessions/<session_id>/
+    session.toml                       # 顶层任务会话索引、成员槽位与多引擎 native_id 映射
+    board.jsonl                        # 会话级共享通信白板追加日志（按需懒创建）
+  worktrees/<project_id>/
+    <lease_id>/                        # 独占分离 HEAD Git Worktree（含挂载的 Junction）
+    <lease_id>.toml                    # 租约元数据与已挂载 Junction 清单（位于 Worktree 之外）
+  skills/                              # 单份独立专业 Skill（纯 Markdown，按会话按需挂载）
 ```
 
 ---

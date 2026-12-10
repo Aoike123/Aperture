@@ -5,7 +5,7 @@
 **Aperture** 是一个独立于宿主 IDE 的薄核多引擎 Agent 工作台，计划从零逐步搭建：
 
 - **载体形态暂不锁死**：不在第 0 天重造 Tauri + 14 个 crate 的庞大空壳。先从单 Rust crate + 极简 CLI 验证原生底座，再延展出本地 HTTP + SSE 控制面与轻量交互界面；后续如需桌面独立窗口，可随时在外围套一层极薄的 Tauri v2 壳，内核无需重写。
-- **M1 首要闭环定为「多引擎原生壳」**：先把 Codex、DSH、Antigravity CLI（及可选 Pi）等原生引擎平权接入同一壳层，做到流式输出、取消、续聊与原生终端同等流畅；随后再叠加算力经济调度、Worktree 协作白板与可插拔外部视口。
+- **M1 首要闭环定为「多 CLI 轮换框架与多引擎原生壳」**：首期优先接入 **`pi`（Pi CLI）**、**`codex`（Codex CLI）**、**`agy`（Antigravity CLI）** 三家引擎，确保任一引擎在单独使用时都完整保留对应的原生自由度；其中显式指定 **`pi` CLI** 作为干净的 API 协议接入引擎（复用其干净的多 Provider API 协议、内置工具循环、JSON/RPC 流式输出与 `--agent-dir` / `--session-dir` 隔离能力，避免 Aperture 重复造一套原始 LLM HTTP/工具循环）；做到流式输出、取消、续聊与原生终端同等流畅。**Claude / DSH** 待账号就绪后通过同一 `EngineAdapter` trait 零侵入接入，不阻塞 M0–M1 主线；随后再叠加算力经济调度、Worktree 协作白板与可插拔外部视口。
 - **零历史包袱**：彻底放弃此前在 `video-workbench` 与重型规划中验证失败的「门禁状态机」「MCP 血缘连线」「强绑 Remotion 分层 Schema」与「工具解锁牢笼」。
 
 ---
@@ -50,28 +50,29 @@
 - **窄目标**：证明 Rust 底座能够无损托管一个原生 CLI 引擎，体验不输直接在终端裸跑。
 - **最小模块清单**：
   - 单一 Rust crate（`aperture-core` + `bin/aperture` 极薄命令行入口）。
-  - 接入 1 个原生 CLI（优先 Codex 或 DSH）：环境变量注入、JSONL / stdout 流式解析、Windows Job Object / 进程树强杀取消、`thread_id` / `session_id` 原生 `resume` 续聊。
+  - 接入 1 个原生 CLI（优先 `pi` 或 `codex`，推荐先以 `pi` 验证干净的 JSON/RPC 协议与原生工具链）：环境变量与独立目录注入、JSONL / RPC 流式解析、Windows Job Object（`KILL_ON_JOB_CLOSE`）托管整棵进程树（覆盖 `.cmd` 封装链如 `pi.cmd` -> 子运行时进程，确保强杀取消后系统无残留孤儿进程）、`session_id` / `thread_id` 原生续聊。
 - **硬验收标准**：
   - `aperture run` 启动单引擎完成一次真实代码修改；中途 `Ctrl+C` 或超时取消后系统无残留孤儿进程；再次带会话 ID 续聊可继承完整上下文。
 - **本阶段明确不做**：不做 GUI、不做多引擎抽象、不做数据库、不做 Worktree、不做白板。
 
-### M1 — 多引擎原生壳成立（首要核心里程碑）
+### M1 — 多 CLI 轮换框架与原生壳成立（首要核心里程碑）
 
-- **窄目标**：打通多引擎平权接入与薄控制面，让多个原生 CLI 在同一壳层下实现干净隔离、热切换与可观测输出。
+- **窄目标**：打通多 CLI 轮换框架与多引擎平权接入，在保证单引擎独立使用时获得完整原生自由度的前提下，实现干净隔离、热切换与可观测输出。
 - **最小模块清单**：
-  - 抽象极简 `EngineAdapter` trait，平权接入 Codex、DSH、Antigravity CLI（及可选 Pi）。
-  - 独立 `HOME` / 账号凭据隔离与参数透传，保证各引擎原生工具链完整保留。
+  - 抽象极简 `EngineAdapter` trait，首期平权接入 **`pi`（作为干净的 API 协议接入引擎）**、**`codex`**、**`agy`（Antigravity CLI）**；**Claude / DSH** 预留为后续可插拔适配器，待账号就绪后零侵入接入。
+  - **多 CLI 轮换与独立自由度保障**：支持在 `pi` / `codex` / `agy`（以及 `pi` 内部多 API Provider/模型）之间显式指定、轻量轮换与失败降级；同时保证单引擎独立使用时原生工具链、Prompt 语义与 CLI 参数完整透传，绝不阉割或锁死能力。
+  - 独立 `HOME` / 配置目录 / 凭据隔离与参数透传，保证各引擎原生工具链完整保留。
   - 统一事件流模型（思考增量、文本增量、工具调用、命令行输出、状态结束/错误）。
   - 极薄本地 HTTP + SSE 服务（10–15 个粗粒度接口）与最小可用交互壳，支持同工作区下热切引擎与会话切换/恢复。
 - **硬验收标准**：
-  - 在同一业务仓库中分别使用 Codex、DSH、Antigravity CLI 跑通带思考链与工具调用的多轮任务；切换引擎或重启服务后可从 `~/.aperture/` 无损恢复历史会话。
+  - 在同一业务仓库中分别使用 `pi`、`codex`、`agy` 跑通带思考链与工具调用的多轮任务，验证单引擎独立跑通与多 CLI 无缝轮换；切换引擎或重启服务后可从 `~/.aperture/` 无损恢复历史会话。
 - **本阶段明确不做**：不做多智能体自动派单、不做 Worktree 并发、不做复杂配置表单与门禁。
 
 ### M2 — 算力经济账本与 Worktree 物理交接
 
 - **窄目标**：把「什么时候用哪家便宜够用模型」与「并行修改绝不互相踩踏」做成确定性程序能力，不靠提示词赌模型自觉。
 - **最小模块清单**：
-  - **算力经济账本**：读取各引擎账号配额与消耗速率（周额度燃烧率 vs 重置周期、Codex 多账号池、DSH 异名号池、0 账号与高峰 2x 识别、不可用时程序级自动降级）。
+  - **算力经济账本**：读取各引擎账号配额与消耗速率（优先覆盖 `pi` 多 Provider API 配置/密钥池、`codex` 多账号池与 `agy usage` 配额状态，识别 0 账号与高峰 2x、不可用时程序级自动降级/轮换；后续账号就绪后可扩展接入 DSH / Claude 池）。
   - **Worktree 物理隔离**：自动为并行写任务创建独立 Git Worktree，附带脏工作区基线快照、Windows Junction 目录映射（`node_modules` 等大依赖秒级复用）、`allowed_paths` 事后越界核验与预检合流。
 - **硬验收标准**：
   - 主账号配额耗尽或未配置时自动按策略切换备选池/引擎；两个独立改动在各自 Worktree 并发执行后，经预检合流无冲突回到主工作区，越界修改被程序精确拦截并给出清晰报告。
@@ -101,7 +102,31 @@
 
 ---
 
-## 5. 电脑级运行态目录规划（`~/.aperture/`）
+## 5. 首期三引擎协议基线与本机环境核验
+
+### 本机环境实测基线
+
+- **基础工具链**：`rustc 1.100.1`、`cargo 1.100.1`、`git`（默认分支 `master`），`node` / `npm` / `pnpm` 可用。
+- **首期三引擎实测就绪**：`pi`（`1.9.0`）、`codex`（`codex-cli 0.169.0`）、`agy`（`1.5.27`）均已在本地安装并通过 CLI 实测。
+
+### 引擎接入矩阵（Tier-1 首期优先 / Tier-2 预留）
+
+| 引擎 | 实测版本与形态 | 核心定位 | 协议与输入输出 | 会话与目录隔离 | 模型/配额与控制参数 | 原生工具链保留 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`pi`** | `1.9.0`（`pi.cmd`） | **干净的 API 协议引擎**（统一承载 OpenAI / DeepSeek / Gemini / OpenRouter / Qwen / Moonshot / ZAI / MiniMax / Anthropic 等 API 模型） | `pi -p --mode json`（单轮流式 JSONL）或 `pi --mode rpc`（常驻 RPC） | `--session-id` / `--session`、`--session-dir`（`PI_CODING_AGENT_SESSION_DIR`）、`--agent-dir`（`PI_CODING_AGENT_DIR`） | `--provider`、`--model <provider/id[:thinking]>`、`--thinking`、各 Provider API Key 环境变量 | 完整保留内置 `read` / `edit` / `write` / `powershell` / `bash`（及可选 `grep`/`find`/`ls`）与 `--skill` |
+| **`codex`** | `codex-cli 0.169.0`（`codex.exe`） | OpenAI Codex 原生 CLI | `codex exec --json`（支持 stdin `-` 传 Prompt） | `codex exec resume <id> --json` / `fork`、`CODEX_HOME`、`-p/--profile`、`-C/--cd` | `-m/--model`、`-s/--sandbox`、`--approve-for-me`、`--skip-git-repo-check` | 完整保留原生 Codex 沙箱/命令执行与文件工具链 |
+| **`agy`** | `1.5.27`（`agy.exe`） | Antigravity 原生 CLI | `agy -p --output-format stream-json`（亦支持 `--input-format stream-json` NDJSON 多轮流式与 `agy acp`） | `-r/--resume/--conversation <id>`、`--settings`、`--add-dir` | `--model`、`--effort`、`--mode`、`agy models`、`agy usage` | 完整保留原生 Antigravity 工具链、MCP 与插件体系 |
+| **`claude / dsh`** | 暂缓（Tier-2 预留） | 后续账号就绪后以同一 `EngineAdapter` trait 零侵入接入 | — | — | — | — |
+
+### Windows 底座前置注意事项
+
+1. **`pi.cmd` 进程树清理**：`pi` 在 Windows 下是 `.cmd` 封装脚本（位于 `C:\Users\LAPTOP\.pi\agent\bin\pi.cmd`），M0 起必须用 Windows Job Object（`KILL_ON_JOB_CLOSE`）托管整棵进程树，防止强杀后残留子进程。
+2. **Prompt 传递防转义失真**：避免直接拼接长命令行参数穿过 `.cmd` 壳，优先采用 stdin / `--` / RPC / NDJSON 协议传递 Prompt。
+3. **可执行文件路径显式可配**：三家 CLI 分布在独立用户目录（`~/.pi/agent/bin`、`nvm\.nodejs`、`AppData\Local\agy\bin`），`~/.aperture/config.toml` 需同时支持 PATH 自动探测与绝对路径覆盖。
+
+---
+
+## 6. 电脑级运行态目录规划（`~/.aperture/`）
 
 业务仓库始终保持干净，Aperture 所有电脑级运行态集中在用户主目录 `~/.aperture/`：
 
@@ -117,13 +142,13 @@
 
 ---
 
-## 6. 既有资产参考清单与防牢笼自检
+## 7. 既有资产参考清单与防牢笼自检
 
 ### 按需参考清单（仅作零件参考，不直接继承架构）
 
 | 来源项目 | 仅建议参考的单个零件 | 明确舍弃的包袱 |
 | :--- | :--- | :--- |
-| `d:\Code\Plugin\agy-hub` | `src/core/worktree.ts`（脏区快照 + Junction + 预检合流）、`wave-board.ts`、`codex-quota.ts`、`codex-accounts.ts`、`dsh-pools.ts`、`nesting.ts`、`backends/{codex,dsh}.ts`、`display_prompt` 隔离 | 宿主 MCP 插件形态局限、前期复杂的配置面板历史过渡代码 |
+| `d:\Code\Plugin\agy-hub` | `src/core/worktree.ts`（脏区快照 + Junction + 预检合流）、`wave-board.ts`、`codex-quota.ts`、`codex-accounts.ts`、`dsh-pools.ts`、`nesting.ts`、`backends/{codex,dsh}.ts`、`display_prompt` 隔离（其中 `dsh-pools.ts` / `backends/dsh.ts` 暂缓至 Claude/DSH 接入阶段参考） | 宿主 MCP 插件形态局限、前期复杂的配置面板历史过渡代码 |
 | `D:\Code\Agent\Meridian`（已封存） | Rust 子进程树取消与 Windows 清理写法、后续若加壳时的极薄 Tauri v2 与 D65 暗房视觉 Token | 14-crate 重型预设骨架 |
 | `D:\Code\Agent\video-workbench` | M4 阶段参考暗房播放器、逐帧导演批注回传、无头帧捕获与确定性 MP4 合成 | `gates.json`、`Stale Ripple`、`Detour`、MCP 画布血缘维护、强绑 Remotion 分层 Schema |
 | `D:\Code\Agent\Meridian` (`archive/v0-ts-draft`) | `Traceleaf`「缩放定理」单会话纯粹性初心 | 早期无白板/无 Worktree 交接的无限递归树 |

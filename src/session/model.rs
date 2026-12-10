@@ -52,6 +52,8 @@ pub struct Member {
     pub name: String,
     pub workspace_mode: WorkspaceMode,
     pub lease_id: Option<String>,
+    /// 当前最近一次入驻该成员槽位运行的引擎名（如 `pi` / `codex` / `agy`）。
+    pub active_engine: Option<String>,
     pub active_profile: Option<String>,
     /// 记录各家引擎在此成员上的原生会话 ID（例如 `codex -> thr_1`、`pi -> sess_2`），
     /// 切走后再切回来时可继续用对应引擎原生 `resume`。
@@ -201,6 +203,7 @@ impl Session {
             name: name.to_string(),
             workspace_mode: mode,
             lease_id: lease_id.clone(),
+            active_engine: None,
             active_profile: None,
             engine_bindings: BTreeMap::new(),
         });
@@ -240,6 +243,31 @@ impl Session {
         member
             .engine_bindings
             .insert(engine_key.to_string(), native_id.to_string());
+        self.save(paths)?;
+        Ok(())
+    }
+
+    /// 记录成员最近一次运行的引擎与档案归属（以及可选的原生会话 ID），使 `session.toml` 清晰可见。
+    pub fn record_engine_run(
+        &mut self,
+        paths: &AperturePaths,
+        member_name: &str,
+        engine_key: &str,
+        profile_name: &str,
+        native_id: Option<&str>,
+    ) -> Result<(), String> {
+        validate_safe_id(engine_key, "engine_key")?;
+        validate_safe_id(profile_name, "profile_name")?;
+        let member = self
+            .member_mut(member_name)
+            .ok_or_else(|| format!("member `{member_name}` not found"))?;
+        member.active_engine = Some(engine_key.to_string());
+        member.active_profile = Some(profile_name.to_string());
+        if let Some(id) = native_id {
+            member
+                .engine_bindings
+                .insert(engine_key.to_string(), id.to_string());
+        }
         self.save(paths)?;
         Ok(())
     }
@@ -291,6 +319,9 @@ impl Session {
             if let Some(lease) = &mem.lease_id {
                 m.set_section_str(&sec, "lease_id", lease);
             }
+            if let Some(engine) = &mem.active_engine {
+                m.set_section_str(&sec, "active_engine", engine);
+            }
             if let Some(profile) = &mem.active_profile {
                 m.set_section_str(&sec, "active_profile", profile);
             }
@@ -330,6 +361,10 @@ impl Session {
                 Some(Value::Str(s)) => Some(s.clone()),
                 _ => None,
             };
+            let active_engine = match sec.get("active_engine") {
+                Some(Value::Str(s)) => Some(s.clone()),
+                _ => None,
+            };
             let active_profile = match sec.get("active_profile") {
                 Some(Value::Str(s)) => Some(s.clone()),
                 _ => None,
@@ -348,6 +383,7 @@ impl Session {
                 name,
                 workspace_mode: WorkspaceMode::parse(mode_raw)?,
                 lease_id,
+                active_engine,
                 active_profile,
                 engine_bindings,
             });

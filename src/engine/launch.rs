@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::engine::switcher::{EngineSwitcher, EngineTarget, RouteRequest};
+use crate::engine::switcher::{EngineKind, EngineSwitcher, EngineTarget, RouteRequest};
 use crate::infra::paths::{AperturePaths, strip_verbatim_prefix};
 use crate::session::model::{Session, WorkspaceMode};
 use crate::workspace::shared::SharedWorkspace;
@@ -18,6 +18,8 @@ pub struct LaunchContext {
     pub workspace_mode: WorkspaceMode,
     /// 实际运行目录：`Inherit` 模式为主仓根目录，`Share` 模式为独占 Worktree 目录。
     pub work_dir: PathBuf,
+    /// 关联的附加工作目录列表（跨多仓联动时由 M1 透传给 `--add-dir` 等原生参数）。
+    pub extra_dirs: Vec<PathBuf>,
     pub lease_id: Option<String>,
     /// 所属顶层会话的白板路径（`~/.aperture/sessions/<session_id>/board.jsonl`）。
     pub board_path: PathBuf,
@@ -79,6 +81,9 @@ pub fn prepare_launch(
         effective_req.member_name = member.name.clone();
     }
     if effective_req.preferred_profile.is_none() && effective_req.preferred_engine.is_none() {
+        if let Some(engine_str) = &member.active_engine {
+            effective_req.preferred_engine = EngineKind::parse(engine_str).ok();
+        }
         effective_req.preferred_profile = member.active_profile.clone();
     }
 
@@ -89,14 +94,39 @@ pub fn prepare_launch(
         .cloned();
     let board_path = strip_verbatim_prefix(&session.board_path(paths));
 
-    // 环境变量叠加顺序：项目公共 Env -> 引擎独立隔离 Env -> Aperture 会话元信息。
+    // 环境变量叠加顺序：项目公共 Env -> 引擎账号隔离 Env -> 会话级原生续聊目录与元信息。
     let mut env = ws.inheritance.shared_env.clone();
     for (k, v) in &target.isolated_env {
         env.insert(k.clone(), v.clone());
     }
+    if target.engine == EngineKind::Pi {
+        let pi_session_dir =
+            strip_verbatim_prefix(&paths.session_native_engine_dir(&session.session_id, "pi"));
+        env.insert(
+            "PI_CODING_AGENT_SESSION_DIR".to_string(),
+            pi_session_dir.to_string_lossy().into_owned(),
+        );
+    }
+    let extra_dirs: Vec<PathBuf> = ws
+        .extra_dirs
+        .iter()
+        .map(|p| strip_verbatim_prefix(p))
+        .collect();
+    if !extra_dirs.is_empty() {
+        let joined = std::env::join_paths(&extra_dirs)
+            .map_err(|e| format!("failed to join extra_dirs into PATH list: {e}"))?;
+        env.insert(
+            "APERTURE_EXTRA_DIRS".to_string(),
+            joined.to_string_lossy().into_owned(),
+        );
+    }
     env.insert("APERTURE_SESSION_ID".to_string(), session.session_id.clone());
     env.insert("APERTURE_MEMBER".to_string(), member.name.clone());
     env.insert("APERTURE_PROJECT_ID".to_string(), ws.project_id.clone());
+    env.insert(
+        "APERTURE_ENGINE_PROFILE".to_string(),
+        format!("{}:{}", target.engine.as_str(), target.profile_name),
+    );
     env.insert(
         "APERTURE_BOARD_PATH".to_string(),
         board_path.to_string_lossy().into_owned(),
@@ -108,6 +138,7 @@ pub fn prepare_launch(
         project_id: ws.project_id.clone(),
         workspace_mode: member.workspace_mode,
         work_dir,
+        extra_dirs,
         lease_id: member.lease_id.clone(),
         board_path,
         target,

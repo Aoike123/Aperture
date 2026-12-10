@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::infra::git;
 use crate::infra::manifest::{Manifest, Value};
 use crate::infra::paths::{
-    AperturePaths, compute_project_id, normalize_path, validate_relative_subpath, validate_safe_id,
-    write_text_file,
+    AperturePaths, compute_project_id, normalize_path, strip_verbatim_prefix,
+    validate_relative_subpath, validate_safe_id, write_text_file,
 };
 
 /// 主工作区存在未提交改动时，新分配 Worktree 的默认基线策略。
@@ -86,7 +86,10 @@ impl InheritanceSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedWorkspace {
     pub project_id: String,
+    /// 唯一的 Git 主仓锚点（决定 Worktree 来源与默认工作目录）。
     pub project_root: PathBuf,
+    /// 可选附加工作目录数组（例如多仓重构时的关联后端/公共库目录，默认空 `[]`）。
+    pub extra_dirs: Vec<PathBuf>,
     pub inheritance: InheritanceSpec,
 }
 
@@ -99,8 +102,24 @@ impl SharedWorkspace {
         Self {
             project_id,
             project_root: root,
+            extra_dirs: Vec::new(),
             inheritance,
         }
+    }
+
+    /// 向当前公共工作空间追加一个关联文件夹（自动规范化并去重，跳过主仓自身）。
+    pub fn add_extra_dir(&mut self, dir: &Path) -> Result<(), String> {
+        if !dir.is_dir() {
+            return Err(format!("extra directory does not exist: {}", dir.display()));
+        }
+        let normalized = normalize_path(dir);
+        if normalized == normalize_path(&self.project_root) {
+            return Ok(());
+        }
+        if !self.extra_dirs.iter().any(|existing| existing == &normalized) {
+            self.extra_dirs.push(normalized);
+        }
+        Ok(())
     }
 
     /// 探测 `target_dir` 所属的 Git 仓库；若本地已有保存的工作空间配置则直接加载，
@@ -145,6 +164,13 @@ impl SharedWorkspace {
                 .to_string_lossy()
                 .into_owned(),
         );
+        m.set_str_array(
+            "extra_dirs",
+            self.extra_dirs
+                .iter()
+                .map(|p| normalize_path(p).to_string_lossy().into_owned())
+                .collect(),
+        );
         m.set_str_array("junction_dirs", self.inheritance.junction_dirs.clone());
         m.set_str_array("copy_paths", self.inheritance.copy_paths.clone());
         m.set_str(
@@ -161,6 +187,14 @@ impl SharedWorkspace {
         let project_id = m.require_str("project_id")?;
         validate_safe_id(&project_id, "project_id")?;
         let project_root = normalize_path(Path::new(&m.require_str("project_root")?));
+        let extra_dirs = m
+            .get_str_array("extra_dirs")
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| strip_verbatim_prefix(Path::new(s)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let junction_dirs = m
             .get_str_array("junction_dirs")
             .map(|s| s.to_vec())
@@ -186,6 +220,7 @@ impl SharedWorkspace {
         let ws = Self {
             project_id,
             project_root,
+            extra_dirs,
             inheritance: InheritanceSpec {
                 junction_dirs,
                 copy_paths,
@@ -211,11 +246,15 @@ mod tests {
             .as_nanos();
         let base = std::env::temp_dir().join(format!("aperture-ws-unit-{unique}"));
         let repo = base.join("repo");
+        let extra = base.join("shared-api");
         fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&extra).unwrap();
         fs::write(repo.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
 
         let paths = AperturePaths::from_root(base.join("aperture-home"));
-        let ws = SharedWorkspace::default_for_repo(&repo);
+        let mut ws = SharedWorkspace::default_for_repo(&repo);
+        ws.add_extra_dir(&extra).expect("extra dir should attach");
+        assert_eq!(ws.extra_dirs.len(), 1);
         assert!(ws.inheritance.shared_env.contains_key("CARGO_TARGET_DIR"));
 
         ws.save(&paths).expect("save should succeed");

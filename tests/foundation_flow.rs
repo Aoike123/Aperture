@@ -198,7 +198,13 @@ fn session_member_board_and_engine_switching_keeps_same_worktree() {
     fs::write(fx.repo.join("main.rs"), "fn main() {}\n").unwrap();
     fx.commit_all("initial commit");
 
+    let legacy_dir = fx.root.join("legacy-ref");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let mut ws = SharedWorkspace::discover_or_load(&fx.paths, &fx.repo).unwrap();
+    ws.add_extra_dir(&legacy_dir).unwrap();
+    ws.save(&fx.paths).unwrap();
     let ws = SharedWorkspace::discover_or_load(&fx.paths, &fx.repo).unwrap();
+    assert_eq!(ws.extra_dirs, vec![legacy_dir.clone()]);
     let mut session = Session::create(&fx.paths, &ws, Some("task-01".to_string())).unwrap();
 
     // 通信白板归属于会话目录下，且按需懒创建（初始时磁盘上不存在）。
@@ -243,7 +249,12 @@ fn session_member_board_and_engine_switching_keeps_same_worktree() {
     .unwrap();
     assert_eq!(codex_ctx.target.engine, EngineKind::Codex);
     assert_eq!(codex_ctx.native_session_id, None);
-    assert!(codex_ctx.env.contains_key("CODEX_HOME"));
+    assert_eq!(codex_ctx.extra_dirs, vec![legacy_dir.clone()]);
+    assert!(codex_ctx.env.contains_key("APERTURE_EXTRA_DIRS"));
+    assert_eq!(
+        codex_ctx.env.get("APERTURE_ENGINE_PROFILE").map(String::as_str),
+        Some("codex:default")
+    );
     assert!(codex_ctx.env.contains_key("CARGO_TARGET_DIR"));
     assert_ne!(codex_ctx.work_dir, ws.project_root);
 
@@ -267,8 +278,18 @@ fn session_member_board_and_engine_switching_keeps_same_worktree() {
     assert_eq!(pi_ctx.work_dir, codex_ctx.work_dir);
     assert_eq!(pi_ctx.board_path, expected_board);
     assert_eq!(pi_ctx.native_session_id, None);
-    assert!(pi_ctx.env.contains_key("PI_CODING_AGENT_DIR"));
-    assert!(pi_ctx.env.contains_key("PI_CODING_AGENT_SESSION_DIR"));
+    assert_eq!(
+        pi_ctx.env.get("APERTURE_ENGINE_PROFILE").map(String::as_str),
+        Some("pi:default")
+    );
+    assert_eq!(
+        pi_ctx
+            .env
+            .get("PI_CODING_AGENT_SESSION_DIR")
+            .map(PathBuf::from),
+        Some(fx.paths.session_native_engine_dir("task-01", "pi"))
+    );
+    assert!(!fx.paths.accounts_dir().exists());
 
     let agy_ctx = prepare_launch(
         &fx.paths,
@@ -285,7 +306,10 @@ fn session_member_board_and_engine_switching_keeps_same_worktree() {
     assert_eq!(agy_ctx.target.engine, EngineKind::Agy);
     assert_eq!(agy_ctx.work_dir, codex_ctx.work_dir);
     assert_eq!(agy_ctx.native_session_id, None);
-    assert!(agy_ctx.env.contains_key("APERTURE_AGY_PROFILE_DIR"));
+    assert_eq!(
+        agy_ctx.env.get("APERTURE_ENGINE_PROFILE").map(String::as_str),
+        Some("agy:default")
+    );
 
     // 切回 Codex 后应能找回之前绑定的原生会话 ID。
     let codex_resumed = prepare_launch(

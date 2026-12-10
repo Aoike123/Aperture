@@ -138,10 +138,11 @@
 ~/.aperture/
   config.toml                          # 引擎路径、默认算力策略、安全与超时参数
   workspaces/<project_id>.toml         # 项目级 SharedWorkspace 公共继承规则
-  accounts/<engine>/<profile>/         # 各引擎多账号/号池状态与隔离 HOME
+  accounts/<engine>/<profile>/         # 各引擎多账号/号池状态与隔离 HOME（默认档案名 default，仅多账号隔离时创建）
   sessions/<session_id>/
-    session.toml                       # 顶层任务会话索引、成员槽位与多引擎 native_id 映射
+    session.toml                       # 顶层任务会话索引、成员槽位、active_engine 与原生 ID 映射
     board.jsonl                        # 会话级共享通信白板追加日志（按需懒创建）
+    native/<engine>/                   # 各引擎在该会话下的原生续聊文件（随会话一并归档）
   worktrees/<project_id>/
     <lease_id>/                        # 独占分离 HEAD Git Worktree（含挂载的 Junction）
     <lease_id>.toml                    # 租约元数据与已挂载 Junction 清单（位于 Worktree 之外）

@@ -230,6 +230,11 @@ impl AperturePaths {
         self.session_dir(session_id).join("board.jsonl")
     }
 
+    /// 某个引擎在当前任务会话下存放原生续聊文件的目录（`sessions/<session_id>/native/<引擎>/`）。
+    pub fn session_native_engine_dir(&self, session_id: &str, engine: &str) -> PathBuf {
+        self.session_dir(session_id).join("native").join(engine)
+    }
+
     pub fn accounts_dir(&self) -> PathBuf {
         self.root.join("accounts")
     }

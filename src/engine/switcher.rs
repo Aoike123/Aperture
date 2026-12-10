@@ -38,7 +38,7 @@ impl EngineKind {
         match self {
             Self::Pi => {
                 if cfg!(windows) {
-                    // Windows 下 `pi` 为 `.cmd` 封装脚本，M0b 需配合 Job Object 托管进程树。
+                    // Windows 下 `pi` 为 `.cmd` 封装脚本，M0b 已通过 Job Object 托管整棵进程树。
                     PathBuf::from("pi.cmd")
                 } else {
                     PathBuf::from("pi")
@@ -50,13 +50,16 @@ impl EngineKind {
     }
 }
 
-/// 单个命名引擎档案（可对应默认入口、特定 API Provider 或独立账号槽位）。
+/// 单个命名引擎档案（默认档案名为 `default`，多账号池时可命名为 `deepseek`、`pool-1` 等）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineProfile {
     pub name: String,
     pub engine: EngineKind,
     pub binary: Option<PathBuf>,
     pub model: Option<String>,
+    /// 为 `false` 时复用本机默认账号凭据（不生成多余的 `accounts/` 目录）；
+    /// 为 `true` 时覆盖 `PI_CODING_AGENT_DIR` / `CODEX_HOME` 做彻底号池隔离。
+    pub isolated_home: bool,
     pub extra_env: BTreeMap<String, String>,
 }
 
@@ -65,6 +68,7 @@ pub struct EngineProfile {
 pub struct RouteRequest {
     pub preferred_engine: Option<EngineKind>,
     pub preferred_profile: Option<String>,
+    pub model_override: Option<String>,
     pub member_name: String,
 }
 
@@ -95,63 +99,63 @@ impl StaticSwitcher {
         Self { profiles }
     }
 
-    /// 注册首期默认三引擎档案（`pi`、`codex`、`agy`），默认优先选 `pi`。
+    /// 注册首期三家引擎的 `default` 档案，默认复用本机凭据并优先选 `pi`。
     pub fn default_tier1() -> Self {
         Self::new(vec![
             EngineProfile {
-                name: "pi".to_string(),
+                name: "default".to_string(),
                 engine: EngineKind::Pi,
                 binary: None,
                 model: None,
+                isolated_home: false,
                 extra_env: BTreeMap::new(),
             },
             EngineProfile {
-                name: "codex".to_string(),
+                name: "default".to_string(),
                 engine: EngineKind::Codex,
                 binary: None,
                 model: None,
+                isolated_home: false,
                 extra_env: BTreeMap::new(),
             },
             EngineProfile {
-                name: "agy".to_string(),
+                name: "default".to_string(),
                 engine: EngineKind::Agy,
                 binary: None,
                 model: None,
+                isolated_home: false,
                 extra_env: BTreeMap::new(),
             },
         ])
     }
 
     fn resolve_profile(&self, req: &RouteRequest) -> Result<&EngineProfile, String> {
-        if let Some(profile_name) = &req.preferred_profile {
-            let found = self
+        match (req.preferred_engine, req.preferred_profile.as_deref()) {
+            (Some(engine), Some(profile_name)) => self
                 .profiles
                 .iter()
-                .find(|p| p.name == *profile_name)
-                .ok_or_else(|| format!("engine profile `{profile_name}` is not registered"))?;
-            if let Some(engine) = req.preferred_engine {
-                if found.engine != engine {
-                    return Err(format!(
-                        "profile `{profile_name}` belongs to `{}`, not `{}`",
-                        found.engine.as_str(),
+                .find(|p| p.engine == engine && p.name == profile_name)
+                .ok_or_else(|| {
+                    format!(
+                        "profile `{profile_name}` is not registered for engine `{}`",
                         engine.as_str()
-                    ));
-                }
-            }
-            return Ok(found);
-        }
-
-        if let Some(engine) = req.preferred_engine {
-            return self
+                    )
+                }),
+            (None, Some(profile_name)) => self
+                .profiles
+                .iter()
+                .find(|p| p.name == profile_name)
+                .ok_or_else(|| format!("engine profile `{profile_name}` is not registered")),
+            (Some(engine), None) => self
                 .profiles
                 .iter()
                 .find(|p| p.engine == engine)
-                .ok_or_else(|| format!("no profile registered for engine `{}`", engine.as_str()));
+                .ok_or_else(|| format!("no profile registered for engine `{}`", engine.as_str())),
+            (None, None) => self
+                .profiles
+                .first()
+                .ok_or_else(|| "no engine profiles configured".to_string()),
         }
-
-        self.profiles
-            .first()
-            .ok_or_else(|| "no engine profiles configured".to_string())
     }
 }
 
@@ -162,13 +166,14 @@ impl EngineSwitcher for StaticSwitcher {
             .binary
             .clone()
             .unwrap_or_else(|| profile.engine.default_binary());
+        let model = req.model_override.clone().or_else(|| profile.model.clone());
         let isolated_env = build_isolated_env(paths, profile);
 
         Ok(EngineTarget {
             profile_name: profile.name.clone(),
             engine: profile.engine,
             binary_hint,
-            model: profile.model.clone(),
+            model,
             isolated_env,
         })
     }
@@ -178,26 +183,23 @@ impl EngineSwitcher for StaticSwitcher {
     }
 }
 
-/// 为每家引擎拼装独立的配置与会话隔离环境变量，落点均位于 `~/.aperture/accounts/`。
+/// 仅当开启 `isolated_home` 时才拼装独立账号目录 `accounts/<引擎>/<档案>/`；
+/// 平时复用本机登录态，原生会话文件由 `launch.rs` 统一归档到对应 `sessions/<id>/native/` 下。
 fn build_isolated_env(paths: &AperturePaths, profile: &EngineProfile) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let home = strip_verbatim_prefix(&paths.engine_home_dir(profile.engine.as_str(), &profile.name));
-    let home_str = home.to_string_lossy().into_owned();
-
-    match profile.engine {
-        EngineKind::Pi => {
-            env.insert("PI_CODING_AGENT_DIR".to_string(), home_str);
-            let sessions_dir = strip_verbatim_prefix(&home.join("sessions"));
-            env.insert(
-                "PI_CODING_AGENT_SESSION_DIR".to_string(),
-                sessions_dir.to_string_lossy().into_owned(),
-            );
-        }
-        EngineKind::Codex => {
-            env.insert("CODEX_HOME".to_string(), home_str);
-        }
-        EngineKind::Agy => {
-            env.insert("APERTURE_AGY_PROFILE_DIR".to_string(), home_str);
+    if profile.isolated_home {
+        let home = strip_verbatim_prefix(&paths.engine_home_dir(profile.engine.as_str(), &profile.name));
+        let home_str = home.to_string_lossy().into_owned();
+        match profile.engine {
+            EngineKind::Pi => {
+                env.insert("PI_CODING_AGENT_DIR".to_string(), home_str);
+            }
+            EngineKind::Codex => {
+                env.insert("CODEX_HOME".to_string(), home_str);
+            }
+            EngineKind::Agy => {
+                env.insert("APERTURE_AGY_PROFILE_DIR".to_string(), home_str);
+            }
         }
     }
 
@@ -212,7 +214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn static_switcher_routes_all_tier1_engines_with_isolated_env() {
+    fn static_switcher_defaults_keep_host_auth_without_pi_nesting() {
         let paths = AperturePaths::from_root(r"C:\Temp\aperture-test");
         let switcher = StaticSwitcher::default_tier1();
 
@@ -221,25 +223,30 @@ mod tests {
                 &paths,
                 &RouteRequest {
                     preferred_engine: Some(EngineKind::Pi),
+                    preferred_profile: Some("default".to_string()),
+                    model_override: Some("deepseek/deepseek-chat".to_string()),
                     ..Default::default()
                 },
             )
             .unwrap();
         assert_eq!(pi.engine, EngineKind::Pi);
-        assert!(pi.isolated_env.contains_key("PI_CODING_AGENT_DIR"));
-        assert!(pi.isolated_env.contains_key("PI_CODING_AGENT_SESSION_DIR"));
+        assert_eq!(pi.profile_name, "default");
+        assert_eq!(pi.model.as_deref(), Some("deepseek/deepseek-chat"));
+        assert!(pi.isolated_env.is_empty());
 
         let codex = switcher
             .select(
                 &paths,
                 &RouteRequest {
                     preferred_engine: Some(EngineKind::Codex),
+                    preferred_profile: Some("default".to_string()),
                     ..Default::default()
                 },
             )
             .unwrap();
         assert_eq!(codex.engine, EngineKind::Codex);
-        assert!(codex.isolated_env.contains_key("CODEX_HOME"));
+        assert_eq!(codex.profile_name, "default");
+        assert!(codex.isolated_env.is_empty());
 
         let agy = switcher
             .select(
@@ -251,6 +258,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(agy.engine, EngineKind::Agy);
-        assert!(agy.isolated_env.contains_key("APERTURE_AGY_PROFILE_DIR"));
+        assert_eq!(agy.profile_name, "default");
+    }
+
+    #[test]
+    fn isolated_home_profile_uses_clean_account_paths() {
+        let paths = AperturePaths::from_root(r"C:\Temp\aperture-test");
+        let switcher = StaticSwitcher::new(vec![
+            EngineProfile {
+                name: "default".to_string(),
+                engine: EngineKind::Pi,
+                binary: None,
+                model: None,
+                isolated_home: true,
+                extra_env: BTreeMap::new(),
+            },
+            EngineProfile {
+                name: "default".to_string(),
+                engine: EngineKind::Codex,
+                binary: None,
+                model: None,
+                isolated_home: true,
+                extra_env: BTreeMap::new(),
+            },
+        ]);
+
+        let pi = switcher
+            .select(
+                &paths,
+                &RouteRequest {
+                    preferred_engine: Some(EngineKind::Pi),
+                    preferred_profile: Some("default".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            pi.isolated_env.get("PI_CODING_AGENT_DIR").map(String::as_str),
+            Some(r"C:\Temp\aperture-test\accounts\pi\default")
+        );
+
+        let codex = switcher
+            .select(
+                &paths,
+                &RouteRequest {
+                    preferred_engine: Some(EngineKind::Codex),
+                    preferred_profile: Some("default".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            codex.isolated_env.get("CODEX_HOME").map(String::as_str),
+            Some(r"C:\Temp\aperture-test\accounts\codex\default")
+        );
     }
 }

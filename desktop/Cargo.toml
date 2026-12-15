@@ -1,0 +1,14 @@
+[package]
+name = "aperture-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Thin native Tauri v2 Windows desktop shell for Aperture"
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aperture = { path = ".." }
+tauri = { version = "2", features = [] }

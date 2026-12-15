@@ -16,7 +16,7 @@ use crate::engine::runner::{
 };
 use crate::engine::switcher::EngineKind;
 use crate::infra::paths::write_text_file;
-use crate::infra::process::CancelHandle;
+use crate::infra::process::{CancelHandle, headless_command};
 
 const MAX_PREVIEW_CHARS: usize = 200;
 
@@ -43,7 +43,7 @@ pub fn pi_context_file(ctx: &LaunchContext) -> PathBuf {
 /// 根据 [`LaunchContext`] 与 [`RunOptions`] 组装 `pi --mode json` 启动命令。
 pub fn build_pi_command(ctx: &LaunchContext, opts: &RunOptions) -> Command {
     let binary = resolve_pi_binary(&ctx.target.binary_hint);
-    let mut cmd = Command::new(binary);
+    let mut cmd = headless_command(binary);
     cmd.args(["--mode", "json"]);
 
     if let Some(session_file) = &opts.pi_session_file {

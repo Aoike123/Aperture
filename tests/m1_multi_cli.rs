@@ -2,10 +2,10 @@
 //! 验证 Codex/Agy 流式协议、跨槽位切换保持 `user_prompt` 100% 纯净、原生指令/规则/Skill 通道投递、
 //! `transcript.jsonl` 增量同步，以及彻底不创建或暴露 `board.jsonl`。
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,34 +23,9 @@ use aperture_core::workspace::worktree::AllocateOptions;
 use serde::Deserialize;
 
 static NEXT_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-static MOCK_CLI_BIN: OnceLock<PathBuf> = OnceLock::new();
-const MOCK_CLI_SRC: &str = include_str!("fixtures/mock_cli.rs");
 
-fn mock_cli_binary() -> &'static PathBuf {
-    MOCK_CLI_BIN.get_or_init(|| {
-        let dir = std::env::temp_dir().join("aperture-m1-mock-bin");
-        fs::create_dir_all(&dir).unwrap();
-        let pid = std::process::id();
-        let src = dir.join(format!("mock_cli_{pid}.rs"));
-        let bin = dir.join(format!("mock_cli_{pid}{}", std::env::consts::EXE_SUFFIX));
-        fs::write(&src, MOCK_CLI_SRC).unwrap();
-
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let output = Command::new(rustc)
-            .arg(&src)
-            .arg("-O")
-            .arg("-o")
-            .arg(&bin)
-            .output()
-            .expect("rustc should compile mock CLI binary");
-        assert!(
-            output.status.success(),
-            "failed to compile mock CLI: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let _ = fs::remove_file(&src);
-        bin
-    })
+fn mock_cli_binary() -> PathBuf {
+    support::shared_mock_cli_binary()
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,7 +121,7 @@ impl Drop for CleanAssetFixture {
 }
 
 fn run_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    let out = support::headless_cmd("git").arg("-C").arg(dir).args(args).output().unwrap();
     assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
 }
 

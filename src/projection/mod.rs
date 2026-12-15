@@ -1,5 +1,5 @@
 //! 跨槽位原生会话投影层：
-//! 参考 `casr` 与 `session-migrate` 的「中立 IR → 原子写入原生格式 → 回读校验 → 失败自动降级」架构，
+//! 采用「中立对话账本 → 原子写入原生格式 → 回读校验 → 失败自动降级」架构，
 //! 为 `pi`、`codex`、`claude` 生成真正的多轮 JSONL 会话，并为 `agy` 提供官方 `PreInvocation` 钩子摘要通道。
 
 pub mod agy_bridge;
@@ -75,7 +75,7 @@ impl ProjectionChannel {
         }
     }
 
-    /// 转换为 DSH 轨迹看板 `AssetInjected` 所需的标准描述元组 `(channel, native_mechanism, source_turns, bytes, preview)`。
+    /// 转换为运行轨迹看板 `AssetInjected` 所需的标准描述元组 `(channel, native_mechanism, source_turns, bytes, preview)`。
     pub fn trace_descriptor(
         &self,
         preview_text: &str,

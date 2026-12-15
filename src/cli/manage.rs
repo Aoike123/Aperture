@@ -7,6 +7,7 @@ use aperture_core::engine::switcher::{EngineSlot, RouteRequest, StaticSwitcher};
 use aperture_core::infra::paths::AperturePaths;
 use aperture_core::session::{Session, WorkspaceMode};
 use aperture_core::workspace::SharedWorkspace;
+use aperture_core::workspace::merge;
 use aperture_core::workspace::worktree::{self, AllocateOptions};
 
 use crate::cli::{next_val, parse_repo_flag, parse_wt_alloc_flags, resolve_repo_or_cwd};
@@ -101,8 +102,92 @@ pub fn handle_wt(paths: &AperturePaths, args: &[String]) -> Result<(), String> {
             println!("released worktree lease `{lease_id}`");
             Ok(())
         }
+        Some("diff") => {
+            let lease_id = args
+                .get(1)
+                .ok_or_else(|| "usage: aperture wt diff <lease_id> [--repo <path>]".to_string())?;
+            let repo = parse_repo_flag(&args[2..])?;
+            let ws = SharedWorkspace::discover_or_load(paths, &repo)?;
+            let summary = merge::inspect_worktree_diff(paths, &ws.project_id, lease_id, 16_384)?;
+            println!("lease_id: {}", summary.lease_id);
+            println!("changed_files ({}):", summary.changed_files.len());
+            for file in &summary.changed_files {
+                println!("  {file}");
+            }
+            if !summary.diff_stat.is_empty() {
+                println!("diff_stat:\n{}", summary.diff_stat);
+            }
+            if !summary.patch_preview.is_empty() {
+                println!("patch_preview:\n{}", summary.patch_preview);
+            }
+            Ok(())
+        }
+        Some("merge-check") => {
+            let lease_id = args.get(1).ok_or_else(|| {
+                "usage: aperture wt merge-check <lease_id> [--repo <path>] [--allow <rel_prefix>]..."
+                    .to_string()
+            })?;
+            let (repo, allowed, _) = parse_wt_merge_flags(&args[2..], false)?;
+            let ws = SharedWorkspace::discover_or_load(paths, &repo)?;
+            let preflight = merge::preflight_merge(paths, &ws.project_id, lease_id, &allowed)?;
+            println!("lease_id: {}", preflight.lease_id);
+            println!("can_apply: {}", preflight.can_apply);
+            println!("changed_files: {:?}", preflight.changed_files);
+            for v in &preflight.violations {
+                println!("violation: {} ({})", v.path, v.reason);
+            }
+            for c in &preflight.conflicts {
+                println!("conflict: {c}");
+            }
+            if preflight.can_apply {
+                Ok(())
+            } else {
+                Err(format!(
+                    "merge preflight failed for `{lease_id}` ({} violation(s), {} conflict(s))",
+                    preflight.violations.len(),
+                    preflight.conflicts.len()
+                ))
+            }
+        }
+        Some("merge") => {
+            let lease_id = args.get(1).ok_or_else(|| {
+                "usage: aperture wt merge <lease_id> [--repo <path>] [--allow <rel_prefix>]... [--release]"
+                    .to_string()
+            })?;
+            let (repo, allowed, release) = parse_wt_merge_flags(&args[2..], true)?;
+            let ws = SharedWorkspace::discover_or_load(paths, &repo)?;
+            let outcome =
+                merge::merge_worktree_to_root(paths, &ws.project_id, lease_id, &allowed, release)?;
+            println!("lease_id: {}", outcome.lease_id);
+            println!("applied_files ({}):", outcome.applied_files.len());
+            for file in &outcome.applied_files {
+                println!("  {file}");
+            }
+            println!("released_lease: {}", outcome.released_lease);
+            Ok(())
+        }
         other => Err(format!("unknown `wt` action `{}`", other.unwrap_or(""))),
     }
+}
+
+fn parse_wt_merge_flags(
+    args: &[String],
+    allow_release_flag: bool,
+) -> Result<(PathBuf, Vec<String>, bool), String> {
+    let mut repo = None;
+    let mut allowed = Vec::new();
+    let mut release = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => repo = Some(PathBuf::from(next_val(args, &mut i, "--repo")?)),
+            "--allow" => allowed.push(next_val(args, &mut i, "--allow")?.to_string()),
+            "--release" if allow_release_flag => release = true,
+            flag => return Err(format!("unknown flag `{flag}`")),
+        }
+        i += 1;
+    }
+    Ok((resolve_repo_or_cwd(repo)?, allowed, release))
 }
 
 pub fn handle_session(paths: &AperturePaths, args: &[String]) -> Result<(), String> {

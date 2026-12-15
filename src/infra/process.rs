@@ -6,6 +6,24 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitSta
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// 在 Windows 下为子进程命令附加 `CREATE_NO_WINDOW`（`0x0800_0000`），彻底消除控制台黑框闪烁。
+pub fn apply_no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// 构造默认无控制台窗口闪烁的子进程 [`Command`]。
+pub fn headless_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
+    apply_no_window(&mut cmd);
+    cmd
+}
+
 /// 可跨线程安全触发的取消句柄（用于超时、Ctrl+C 或程序主动中止子进程树）。
 #[derive(Clone)]
 pub struct CancelHandle {
@@ -45,6 +63,7 @@ pub struct ManagedChild {
 impl ManagedChild {
     /// 拉起子进程并将其纳入进程树托管边界（Windows Job Object / Unix 进程组）。
     pub fn spawn(cmd: &mut Command) -> Result<Self, String> {
+        apply_no_window(cmd);
         let cancelled = Arc::new(AtomicBool::new(false));
 
         #[cfg(windows)]

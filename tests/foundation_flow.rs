@@ -2,13 +2,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aperture_core::engine::launch::prepare_launch;
 use aperture_core::engine::switcher::{EngineKind, RouteRequest, StaticSwitcher};
 use aperture_core::infra::paths::{AperturePaths, normalize_path};
+use aperture_core::infra::process::headless_command;
 use aperture_core::session::{Session, WorkspaceMode};
 use aperture_core::workspace::SharedWorkspace;
 use aperture_core::workspace::worktree::{self, AllocateOptions};
@@ -66,7 +66,7 @@ impl Drop for TempFixture {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let output = headless_command("git")
         .arg("-C")
         .arg(dir)
         .args(args)

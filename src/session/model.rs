@@ -100,6 +100,8 @@ pub struct Session {
     pub project_root: PathBuf,
     #[serde(default)]
     pub created_at_epoch_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub members: Vec<Member>,
 }
@@ -131,6 +133,7 @@ impl Session {
             project_id: ws.project_id.clone(),
             project_root: normalize_path(&ws.project_root),
             created_at_epoch_secs: created_at,
+            title: None,
             members: Vec::new(),
         };
         session.save(paths)?;
@@ -370,6 +373,74 @@ impl Session {
         self.members.remove(pos);
         self.save(paths)?;
         Ok(())
+    }
+
+    /// 设置或清空会话标题（自动折叠换行、截断至 80 字符边界并持久化到 `session.toml`）。
+    pub fn set_title(
+        &mut self,
+        paths: &AperturePaths,
+        title: Option<String>,
+    ) -> Result<(), String> {
+        self.title = title.and_then(|raw| {
+            let collapsed = raw
+                .replace(['\r', '\n'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if collapsed.is_empty() {
+                None
+            } else {
+                Some(collapsed.chars().take(80).collect())
+            }
+        });
+        self.save(paths)?;
+        Ok(())
+    }
+
+    /// 从首轮用户输入推导简洁会话标题（取首个非空有效行，剥离前导 `#`/空白，超 44 字符安全截断加 `...`）。
+    pub fn derive_title_from_prompt(prompt: &str) -> Option<String> {
+        let first_line = prompt.lines().find_map(|line| {
+            let cleaned = line
+                .trim()
+                .trim_start_matches(|c: char| c == '#' || c.is_whitespace())
+                .trim();
+            (!cleaned.is_empty()).then_some(cleaned)
+        })?;
+        let mut chars = first_line.chars();
+        let prefix: String = chars.by_ref().take(44).collect();
+        if chars.next().is_some() {
+            Some(format!("{prefix}..."))
+        } else {
+            Some(prefix)
+        }
+    }
+
+    /// 删除指定会话：先安全释放其下所有成员持有的 Worktree 租约（含卸载 Junction），再移除会话目录。
+    pub fn delete(paths: &AperturePaths, session_id: &str) -> Result<bool, String> {
+        validate_safe_id(session_id, "session_id")?;
+        let session_file = paths.session_file(session_id);
+        let session_dir = paths.session_dir(session_id);
+        if !session_file.is_file() && !session_dir.exists() {
+            return Ok(false);
+        }
+        if session_file.is_file()
+            && let Ok(session) = Self::load(paths, session_id)
+        {
+            for member in &session.members {
+                if let Some(lease_id) = &member.lease_id {
+                    let _ = worktree::release_worktree(paths, &session.project_id, lease_id);
+                }
+            }
+        }
+        if session_dir.exists() {
+            fs::remove_dir_all(&session_dir).map_err(|e| {
+                format!(
+                    "failed to delete session directory {}: {e}",
+                    session_dir.display()
+                )
+            })?;
+        }
+        Ok(true)
     }
 }
 

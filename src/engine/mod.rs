@@ -7,6 +7,7 @@ pub mod event;
 pub mod launch;
 pub mod pi;
 pub mod rotate;
+mod rotate_trace;
 pub mod runner;
 pub mod switcher;
 

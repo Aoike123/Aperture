@@ -1,6 +1,7 @@
 //! 命令行子模块：按「管理型命令」、「多引擎流式执行」与「轨迹看板查看」分离，保持入口简洁易读。
 
 pub mod manage;
+pub mod ops;
 pub mod run;
 pub mod setup;
 pub mod trace;

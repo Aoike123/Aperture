@@ -1,9 +1,13 @@
 //! Aperture 薄确定性物理核（`aperture-core`）。
 
+pub mod collab;
+pub mod economy;
 pub mod engine;
 pub mod infra;
 pub mod projection;
+pub mod server;
 pub mod session;
+pub mod stage;
 pub mod workspace;
 
 pub const APP_NAME: &str = "aperture";

@@ -52,9 +52,18 @@ pub fn handle_run(paths: &AperturePaths, args: &[String]) -> Result<(), String> 
         model_override: parsed.model.clone(),
         member_name: parsed.member_name.clone(),
     };
+    let resolved_skills: Vec<PathBuf> = parsed
+        .skill_paths
+        .iter()
+        .map(|p| {
+            p.to_str()
+                .and_then(|s| aperture_core::collab::resolve_skill_path(paths, s).ok())
+                .unwrap_or_else(|| p.clone())
+        })
+        .collect();
     let run_opts = RunOptions {
         prompt: parsed.prompt,
-        skill_paths: parsed.skill_paths,
+        skill_paths: resolved_skills,
         model_override: parsed.model,
         thinking_level: parsed.thinking,
         timeout: parsed.timeout_secs.map(Duration::from_secs),

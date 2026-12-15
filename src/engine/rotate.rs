@@ -1,21 +1,25 @@
 //! 多 CLI / 多账号槽位轮换调度器：
-//! 串联 `StaticSwitcher` 选路、同 Worktree 启动契约、原生资产投递、`transcript.jsonl` 增量记账、
-//! 可关闭的 DSH 轨迹看板录制，以及失败自动切换备选槽位。
+//! 串联 `StaticSwitcher` 与 `EconomyLedger` 选路、同 Worktree 启动契约、原生资产投递、
+//! `transcript.jsonl` 增量记账、可关闭的全链路运行轨迹录制，以及带脏写保护的失败自动切换。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::economy::{
+    EconomyLedger, UsageEntry, capture_worktree_fingerprint, has_dirty_mutation,
+};
 use crate::engine::event::{AgentEvent, RunOptions, TurnResult, TurnStatus};
 use crate::engine::launch::{LaunchContext, prepare_launch};
-use crate::projection::{self, ProjectedLaunch, ProjectionChannel, agy_bridge};
-use crate::engine::runner::{build_engine_command, run_engine_turn_with_hook, summarize_command_args};
+use crate::engine::rotate_trace::{
+    notify_fallback, record_prelaunch_trace, record_runtime_event, record_turn_finished,
+};
+use crate::engine::runner::run_engine_turn_with_hook;
 use crate::engine::switcher::{EngineKind, EngineSlot, EngineSwitcher, RouteRequest, StaticSwitcher};
 use crate::infra::paths::{AperturePaths, now_epoch_secs};
 use crate::infra::process::CancelHandle;
-use crate::infra::trace::{
-    TraceEventKind, TraceRecorder, clip_chars, resolve_trace_enabled, summarize_env_keys,
-};
+use crate::infra::trace::{TraceRecorder, resolve_trace_enabled};
+use crate::projection::{self, ProjectedLaunch, ProjectionChannel, agy_bridge};
 use crate::session::{Session, slot_binding_key, transcript};
 use crate::workspace::SharedWorkspace;
 
@@ -96,7 +100,7 @@ pub fn run_member_turn(
     )
 }
 
-/// 为指定成员执行一轮对话：同槽位原生零注入续聊，跨槽位走原生通道交接，失败时按备选链切换。
+/// 为指定成员执行一轮对话：同槽位原生零注入续聊，跨槽位走原生通道交接，失败时按算力账本与脏写护栏安全切换。
 #[allow(clippy::too_many_arguments)]
 pub fn run_member_turn_with_hook<H>(
     paths: &AperturePaths,
@@ -133,12 +137,22 @@ where
     };
 
     let preferred_slot = resolve_preferred_slot(switcher, req);
-    let candidates = switcher.candidate_slots(
+    let raw_candidates = switcher.candidate_slots(
         preferred_slot.as_ref(),
         active_slot.as_ref(),
         &rotation.fallback_slots,
         rotation.auto_rotate,
     );
+    if raw_candidates.is_empty() {
+        return Err("no candidate engine slots available for rotation".to_string());
+    }
+
+    let mut ledger = EconomyLedger::load(paths)?;
+    let candidates = if rotation.auto_rotate || !rotation.fallback_slots.is_empty() {
+        ledger.filter_available_slots(&raw_candidates, now_epoch_secs())
+    } else {
+        raw_candidates
+    };
     if candidates.is_empty() {
         return Err("no candidate engine slots available for rotation".to_string());
     }
@@ -156,7 +170,7 @@ where
     );
 
     let mut attempts = Vec::new();
-    let total = candidates.len();
+    let prompt_chars = opts.prompt.chars().count();
 
     for (idx, slot) in candidates.iter().enumerate() {
         let is_first = idx == 0;
@@ -176,32 +190,38 @@ where
             member_name: member_name.to_string(),
         };
 
-        let mut launch_ctx = match prepare_launch(paths, ws, session, member_name, switcher, &attempt_req) {
-            Ok(c) => c,
-            Err(err) => {
-                attempts.push(AttemptRecord {
-                    slot: slot.clone(),
-                    status: None,
-                    error_message: Some(err.clone()),
-                });
-                if let Some(next) = next_slot {
-                    notify_fallback(
-                        &mut recorder,
-                        slot,
-                        next,
-                        &format!("unavailable ({err})"),
-                        &err,
-                        on_event,
-                    );
-                    continue;
+        let mut launch_ctx =
+            match prepare_launch(paths, ws, session, member_name, switcher, &attempt_req) {
+                Ok(c) => c,
+                Err(err) => {
+                    attempts.push(AttemptRecord {
+                        slot: slot.clone(),
+                        status: None,
+                        error_message: Some(err.clone()),
+                    });
+                    if let Some(next) = next_slot {
+                        notify_fallback(
+                            &mut recorder,
+                            slot,
+                            next,
+                            &format!("unavailable ({err})"),
+                            &err,
+                            on_event,
+                        );
+                        continue;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
 
         let synced_seq = session
             .member(member_name)
-            .map(|m| m.synced_seq_for(launch_ctx.target.engine.as_str(), &launch_ctx.target.profile_name))
+            .map(|m| {
+                m.synced_seq_for(
+                    launch_ctx.target.engine.as_str(),
+                    &launch_ctx.target.profile_name,
+                )
+            })
             .unwrap_or(0);
         let agy_bridge_on = rotation
             .agy_bridge_override
@@ -238,6 +258,7 @@ where
             &projected,
         );
 
+        let pre_fp = capture_worktree_fingerprint(&launch_ctx.work_dir);
         let started_at = Instant::now();
         let outcome = run_engine_turn_with_hook(
             &launch_ctx,
@@ -259,16 +280,31 @@ where
                     status: None,
                     error_message: Some(spawn_err.clone()),
                 });
-                recorder.record(
+                record_turn_finished(
+                    &mut recorder,
                     &slot_key,
-                    TraceEventKind::TurnFinished {
+                    TurnStatus::Failed,
+                    duration_ms,
+                    launch_ctx.native_session_id.clone(),
+                    0,
+                    0,
+                    Some(spawn_err.clone()),
+                );
+                let _ = ledger.record_turn_outcome(
+                    paths,
+                    &UsageEntry {
+                        timestamp_epoch_secs: now_epoch_secs(),
+                        session_id: session.session_id.clone(),
+                        member: member_name.to_string(),
+                        turn_id: turn_id.clone(),
+                        slot: slot_key.clone(),
                         status: TurnStatus::Failed,
                         duration_ms,
-                        native_session_id: launch_ctx.native_session_id.clone(),
+                        prompt_chars,
                         output_chars: 0,
                         thinking_chars: 0,
-                        error_message: Some(spawn_err.clone()),
                     },
+                    Some(&spawn_err),
                 );
                 if let Some(next) = next_slot {
                     notify_fallback(
@@ -289,16 +325,33 @@ where
                     status: Some(turn_result.status),
                     error_message: turn_result.error_message.clone(),
                 });
-                recorder.record(
+                let output_chars = turn_result.final_text.chars().count();
+                let thinking_chars = turn_result.thinking_text.chars().count();
+                record_turn_finished(
+                    &mut recorder,
                     &slot_key,
-                    TraceEventKind::TurnFinished {
+                    turn_result.status,
+                    duration_ms,
+                    turn_result.native_session_id.clone(),
+                    output_chars,
+                    thinking_chars,
+                    turn_result.error_message.clone(),
+                );
+                let _ = ledger.record_turn_outcome(
+                    paths,
+                    &UsageEntry {
+                        timestamp_epoch_secs: now_epoch_secs(),
+                        session_id: session.session_id.clone(),
+                        member: member_name.to_string(),
+                        turn_id: turn_id.clone(),
+                        slot: slot_key.clone(),
                         status: turn_result.status,
                         duration_ms,
-                        native_session_id: turn_result.native_session_id.clone(),
-                        output_chars: turn_result.final_text.chars().count(),
-                        thinking_chars: turn_result.thinking_text.chars().count(),
-                        error_message: turn_result.error_message.clone(),
+                        prompt_chars,
+                        output_chars,
+                        thinking_chars,
                     },
+                    turn_result.error_message.as_deref(),
                 );
 
                 let binding_key = slot_binding_key(
@@ -333,21 +386,31 @@ where
                     }
                     TurnStatus::Failed | TurnStatus::TimedOut => {
                         if let Some(next) = next_slot {
-                            let reason = turn_result
-                                .error_message
-                                .as_deref()
-                                .unwrap_or(turn_result.status.as_str());
-                            notify_fallback(
-                                &mut recorder,
-                                slot,
-                                next,
-                                &format!("ended with {} ({reason})", turn_result.status.as_str()),
-                                reason,
-                                on_event,
-                            );
-                            continue;
+                            if has_dirty_mutation(pre_fp.as_ref(), &launch_ctx.work_dir) {
+                                on_event(&AgentEvent::Warning {
+                                    message: format!(
+                                        "slot `{slot_key}` failed after mutating files in `{}`; halting auto-rotation to `{}` to prevent dirty replay",
+                                        launch_ctx.work_dir.display(),
+                                        next.key()
+                                    ),
+                                });
+                            } else {
+                                let reason = turn_result
+                                    .error_message
+                                    .as_deref()
+                                    .unwrap_or(turn_result.status.as_str());
+                                notify_fallback(
+                                    &mut recorder,
+                                    slot,
+                                    next,
+                                    &format!("ended with {} ({reason})", turn_result.status.as_str()),
+                                    reason,
+                                    on_event,
+                                );
+                                continue;
+                            }
                         }
-                        if idx + 1 == total && active_slot.is_none() {
+                        if active_slot.is_none() {
                             session.record_engine_run(
                                 paths,
                                 member_name,
@@ -374,29 +437,6 @@ where
     Err("rotation loop exited unexpectedly without result".to_string())
 }
 
-fn notify_fallback(
-    recorder: &mut TraceRecorder,
-    slot: &EngineSlot,
-    next: &EngineSlot,
-    detail: &str,
-    reason: &str,
-    on_event: &mut dyn FnMut(&AgentEvent),
-) {
-    let from_slot = slot.key();
-    let to_slot = next.key();
-    recorder.record(
-        &from_slot,
-        TraceEventKind::FallbackTriggered {
-            from_slot: from_slot.clone(),
-            to_slot: to_slot.clone(),
-            reason: reason.to_string(),
-        },
-    );
-    on_event(&AgentEvent::Warning {
-        message: format!("slot `{from_slot}` {detail}; rotating to `{to_slot}`"),
-    });
-}
-
 fn resolve_preferred_slot(switcher: &StaticSwitcher, req: &RouteRequest) -> Option<EngineSlot> {
     match (req.preferred_engine, req.preferred_profile.as_deref()) {
         (Some(engine), Some(profile)) => Some(EngineSlot::new(engine, profile)),
@@ -410,11 +450,7 @@ fn resolve_preferred_slot(switcher: &StaticSwitcher, req: &RouteRequest) -> Opti
     }
 }
 
-fn apply_projection(
-    ctx: &mut LaunchContext,
-    opts: &mut RunOptions,
-    projected: &ProjectedLaunch,
-) {
+fn apply_projection(ctx: &mut LaunchContext, opts: &mut RunOptions, projected: &ProjectedLaunch) {
     if let Some(id) = &projected.override_native_session_id {
         ctx.native_session_id = Some(id.clone());
     }
@@ -432,138 +468,85 @@ fn apply_projection(
     }
 }
 
-fn record_prelaunch_trace(
-    recorder: &mut TraceRecorder,
-    ctx: &LaunchContext,
-    opts: &RunOptions,
-    candidates: &[EngineSlot],
-    attempt_idx: usize,
-    projected: &ProjectedLaunch,
-) {
-    if !recorder.is_enabled() {
-        return;
-    }
-    let slot_key = slot_binding_key(ctx.target.engine.as_str(), &ctx.target.profile_name);
-    recorder.record(
-        &slot_key,
-        TraceEventKind::RouteSelected {
-            candidates: candidates.iter().map(EngineSlot::key).collect(),
-            reason: if attempt_idx == 0 {
-                "initial".to_string()
-            } else {
-                "fallback".to_string()
-            },
-            work_dir: ctx.work_dir.display().to_string(),
-            extra_dirs: ctx
-                .extra_dirs
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect(),
-            resume_native_id: ctx.native_session_id.clone(),
-        },
-    );
-
-    let record_asset = |rec: &mut TraceRecorder, ch: &str, mech: &str, turns: usize, bytes: usize, prev: String| {
-        rec.record(&slot_key, TraceEventKind::AssetInjected {
-            channel: ch.to_string(), native_mechanism: mech.to_string(),
-            source_turns: turns, bytes, preview: prev,
-        });
-    };
-
-    let (ws_mech, skill_mech, sys_mech, prompt_mech) = match ctx.target.engine {
-        EngineKind::Pi => ("pi:cwd", "pi:--skill", "pi:--append-system-prompt", "stdin"),
-        EngineKind::Codex => ("codex:--cd/--add-dir", "codex:skill_ref", "codex:-c developer_instructions", "stdin (-)"),
-        EngineKind::Agy => ("agy:cwd/--add-dir", "agy:skill_ref", "agy:explicit_context", "agy:-p="),
-        EngineKind::Claude => ("claude:cwd/--add-dir", "claude:skill_ref", "claude:--append-system-prompt", "stdin"),
-    };
-    record_asset(
-        recorder,
-        "workspace",
-        ws_mech,
-        0,
-        0,
-        format!("{} (extra_dirs={})", ctx.work_dir.display(), ctx.extra_dirs.len()),
-    );
-    record_asset(recorder, "account_env", "process_env", 0, ctx.env.len(), summarize_env_keys(&ctx.env));
-    if !opts.skill_paths.is_empty() {
-        let joined = opts.skill_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
-        record_asset(recorder, "skill", skill_mech, 0, opts.skill_paths.len(), clip_chars(&joined, 200));
-    }
-    if let Some((ch, mech, turns, bytes, preview)) =
-        projected.channel.trace_descriptor(&projected.preview_text, projected.payload_bytes)
-    {
-        record_asset(recorder, ch, &mech, turns, bytes, clip_chars(&preview, 200));
-    } else if let Some(sys_ctx) = opts.system_context.as_deref().filter(|s| !s.is_empty()) {
-        record_asset(recorder, "system_context", sys_mech, 0, sys_ctx.len(), clip_chars(sys_ctx, 200));
-    }
-    record_asset(recorder, "user_prompt", prompt_mech, 0, opts.prompt.len(), clip_chars(&opts.prompt, 200));
-
-    let cmd = build_engine_command(ctx, opts);
-    recorder.record(
-        &slot_key,
-        TraceEventKind::ProcessSpawned {
-            binary: cmd.get_program().to_string_lossy().into_owned(),
-            args_preview: summarize_command_args(&cmd),
-            cwd: ctx.work_dir.display().to_string(),
-        },
-    );
-}
-
-fn record_runtime_event(recorder: &mut TraceRecorder, slot_key: &str, ev: &AgentEvent) {
-    match ev {
-        AgentEvent::SessionReady {
-            native_session_id, ..
-        } => {
-            recorder.record(
-                slot_key,
-                TraceEventKind::SessionBound {
-                    native_session_id: native_session_id.clone(),
-                },
-            );
-        }
-        AgentEvent::ToolStart {
-            call_id,
-            tool_name,
-            args_summary,
-        } => {
-            recorder.record(
-                slot_key,
-                TraceEventKind::ToolActivity {
-                    phase: "start".to_string(),
-                    call_id: call_id.clone(),
-                    tool_name: tool_name.clone(),
-                    summary: clip_chars(args_summary, 200),
-                    is_error: None,
-                    duration_ms: None,
-                },
-            );
-        }
-        AgentEvent::ToolEnd {
-            call_id,
-            tool_name,
-            is_error,
-            duration_ms,
-            output_preview,
-        } => {
-            recorder.record(
-                slot_key,
-                TraceEventKind::ToolActivity {
-                    phase: "end".to_string(),
-                    call_id: call_id.clone(),
-                    tool_name: tool_name.clone(),
-                    summary: clip_chars(output_preview, 200),
-                    is_error: Some(*is_error),
-                    duration_ms: *duration_ms,
-                },
-            );
-        }
-        _ => {}
-    }
-}
-
 fn next_turn_id() -> String {
     let seq = NEXT_TURN_SEQ.fetch_add(1, Ordering::Relaxed);
     let secs = now_epoch_secs();
     let pid = std::process::id();
     format!("turn-{secs}-{pid:x}-{seq:02x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::engine::switcher::EngineProfile;
+    use crate::infra::paths::normalize_path;
+    use crate::infra::process::headless_command;
+    use crate::session::WorkspaceMode;
+    use crate::workspace::worktree::AllocateOptions;
+
+    #[test]
+    fn skips_cooled_down_slots_and_blocks_fallback_replay_after_dirty_mutation() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = normalize_path(&std::env::temp_dir().join(format!("aperture-rot-econ-{nanos}")));
+        let (repo, home, bin_dir) = (root.join("repo"), root.join("home"), root.join("bin"));
+        for d in [&repo, &home, &bin_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for args in [&["init"][..], &["config", "user.name", "A"], &["config", "user.email", "a@b.c"]] {
+            assert!(headless_command("git").arg("-C").arg(&repo).args(args).output().unwrap().status.success());
+        }
+        fs::write(repo.join("README.md"), "# Init\n").unwrap();
+        assert!(headless_command("git").arg("-C").arg(&repo).args(["add", "."]).output().unwrap().status.success());
+        assert!(headless_command("git").arg("-C").arg(&repo).args(["commit", "-m", "init"]).output().unwrap().status.success());
+
+        let (helper_src, helper_bin) = (bin_dir.join("s.rs"), bin_dir.join(format!("s{}", std::env::consts::EXE_SUFFIX)));
+        fs::write(&helper_src, r##"use std::{env, fs, io::Read};
+fn main() {
+    let mut b = String::new(); let _ = std::io::stdin().read_to_string(&mut b);
+    if env::var("STUB_ACTION").unwrap_or_default() == "dirty_fail" {
+        fs::write("dirty.txt", "partial").unwrap();
+        println!(r#"{{"type":"turn.failed","error":{{"message":"crashed after write"}}}}"#);
+        std::process::exit(1);
+    }
+    println!(r#"{{"type":"thread.started","thread_id":"thr-ok"}}"#);
+    println!(r#"{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"ok"}}}}"#);
+    println!(r#"{{"type":"turn.completed"}}"#);
+}"##).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        assert!(headless_command(rustc).arg(&helper_src).arg("-o").arg(&helper_bin).status().unwrap().success());
+
+        let dirty_env = BTreeMap::from([("STUB_ACTION".into(), "dirty_fail".into())]);
+        let switcher = StaticSwitcher::new(vec![
+            EngineProfile { name: "acct-1".into(), engine: EngineKind::Codex, binary: Some(helper_bin.clone()), model: None, isolated_home: true, extra_env: dirty_env },
+            EngineProfile { name: "acct-2".into(), engine: EngineKind::Codex, binary: Some(helper_bin), model: None, isolated_home: true, extra_env: BTreeMap::new() },
+        ]);
+
+        let paths = AperturePaths::from_root(home);
+        let ws = SharedWorkspace::discover_or_load(&paths, &repo).unwrap();
+        let mut session = Session::create(&paths, &ws, Some("s-guard".into())).unwrap();
+        session.add_member(&paths, &ws, "main", WorkspaceMode::Inherit, AllocateOptions::default()).unwrap();
+
+        let req = RouteRequest { preferred_engine: Some(EngineKind::Codex), preferred_profile: Some("acct-1".into()), ..Default::default() };
+        let rot_opts = RotationOptions { fallback_slots: vec![EngineSlot::new(EngineKind::Codex, "acct-2")], trace_enabled: Some(false), ..Default::default() };
+
+        // 1. 脏写失败：阻止自动重放到 acct-2，并发出明确告警。
+        let mut warnings = Vec::new();
+        let dirty_rot = run_member_turn(&paths, &ws, &mut session, "main", &switcher, &req, &RunOptions { prompt: "try".into(), ..Default::default() }, &rot_opts, &mut |ev| {
+            if let AgentEvent::Warning { message } = ev { warnings.push(message.clone()); }
+        }).unwrap();
+        assert_eq!(dirty_rot.result.status, TurnStatus::Failed);
+        assert_eq!(dirty_rot.attempts.len(), 1);
+        assert!(warnings.iter().any(|w| w.contains("dirty replay")));
+
+        // 2. 下一轮：acct-1 因前次失败已进入 EconomyLedger 冷却，选路直接跳过 acct-1 命中健康 acct-2。
+        let clean_rot = run_member_turn(&paths, &ws, &mut session, "main", &switcher, &req, &RunOptions { prompt: "ok".into(), ..Default::default() }, &rot_opts, &mut |_| {}).unwrap();
+        assert_eq!(clean_rot.result.status, TurnStatus::Completed);
+        assert_eq!(clean_rot.attempts.len(), 1);
+        assert_eq!(clean_rot.selected.target.profile_name, "acct-2");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

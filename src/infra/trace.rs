@@ -1,4 +1,4 @@
-//! DSH 风格全链路运行轨迹看板（`sessions/<id>/trace.jsonl`）：
+//! 全链路运行轨迹看板（`sessions/<id>/trace.jsonl`）：
 //! 精确记录每一次调度中「给哪个槽位注入了什么身份的资产」以及「过程中真的读写/执行了什么」，
 //! 支持通过 `config.toml`、`APERTURE_TRACE=0` 或 `--no-trace` 一键零开销关闭。
 
@@ -247,7 +247,7 @@ pub fn summarize_env_keys(env: &BTreeMap<String, String>) -> String {
         .join(", ")
 }
 
-/// 将轨迹事件格式化为按轮次分组、带相对毫秒偏移的 DSH 风格可读看板。
+/// 将轨迹事件格式化为按轮次分组、带相对毫秒偏移的可读运行轨迹看板。
 pub fn format_trace_board(
     events: &[TraceEvent],
     turn_filter: Option<&str>,

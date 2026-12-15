@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0B0C0E">
+  <title>Aperture — Multi-Engine Agent Workbench</title>
+  <style>
+    :root {
+      --surface-monitor: #0A0B0E;
+      --surface-stage: #0B0C0E;
+      --surface-panel: #121417;
+      --surface-strip: #16191F;
+      --surface-card: #181B20;
+      --surface-raise: #20242B;
+      --line: #252A32;
+      --text: #E6E9EF;
+      --muted: #8B93A1;
+      --amber: #E59A38;
+      --amber-hi: #F5C378;
+      --cyan: #38A39D;
+      --red: #E0483E;
+      --red-soft: #F27D75;
+    }
+    html, body { margin: 0; height: 100%; background: #0B0C0E; color: #E6E9EF; }
+  </style>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div id="workbenchGrid" class="t3-shell">
+    <!-- T3 Code Left Project & Thread Sidebar -->
+    <aside id="leftRail" class="t3-sidebar">
+      <div class="sb-top">
+        <div class="brand-row">
+          <div class="brand">
+            <svg viewBox="0 0 20 20" class="brand-mark" aria-hidden="true">
+              <circle cx="10" cy="10" r="8" stroke="#E59A38" stroke-width="1.7" fill="#121417"/>
+              <polygon points="10,4.5 14.8,7.3 14.8,12.7 10,15.5 5.2,12.7 5.2,7.3" stroke="#E59A38" stroke-width="1.1" fill="none" opacity="0.72"/>
+              <circle cx="10" cy="10" r="2.2" fill="#38A39D"/>
+            </svg>
+            <span class="brand-title">Aperture</span>
+            <span id="verTag" class="ver-tag">v0.1</span>
+          </div>
+          <button id="btnAddProject" class="icon-btn" title="Add Git Project Folder">
+            <svg viewBox="0 0 16 16" class="ico"><path d="M1.8 4.2h4.2l1.4 1.6h6.8v7.4H1.8z"/><line x1="8" y1="7.5" x2="8" y2="11.5"/><line x1="6" y1="9.5" x2="10" y2="9.5"/></svg>
+          </button>
+        </div>
+
+        <button id="btnNewThread" class="new-thread-btn" title="New Thread (Ctrl+N)">
+          <svg viewBox="0 0 16 16" class="ico"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+          <span>New thread</span>
+          <kbd class="kbd-hint">Ctrl+N</kbd>
+        </button>
+      </div>
+
+      <div id="projectTree" class="project-tree"></div>
+
+      <div class="sb-foot">
+        <button id="btnOpenSlots" class="sb-foot-btn" title="Providers, Multi-Account Slots &amp; Quota">
+          <span id="healthSummaryDot" class="dot ok"></span>
+          <span>Providers</span>
+        </button>
+        <button id="btnOpenSkills" class="sb-foot-btn" title="Portable Markdown Skills (~/.aperture/skills/*.md)">
+          <svg viewBox="0 0 16 16" class="ico"><path d="M3.5 2.2h6.6l2.4 2.4v9.2H3.5z"/><path d="M5.5 8h5M5.5 10.6h3.5"/></svg>
+          <span>Skills</span>
+        </button>
+        <span class="sb-sse" title="Loopback event stream">
+          <span id="sseDot" class="dot"></span>
+          <span id="sseLabel" class="mono">idle</span>
+        </span>
+      </div>
+    </aside>
+
+    <!-- T3 Code Spacious Center Conversation Stage -->
+    <main id="centerStage" class="t3-main">
+      <header class="stage-header">
+        <div class="header-left">
+          <button id="btnToggleLeft" class="icon-btn" title="Toggle Sidebar ([)">
+            <svg viewBox="0 0 16 16" class="ico"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><line x1="5.8" y1="2.5" x2="5.8" y2="13.5"/></svg>
+          </button>
+          <div class="breadcrumbs">
+            <span id="crumbProject" class="crumb-proj">Project</span>
+            <span class="crumb-sep">/</span>
+            <span id="crumbThread" class="crumb-thread" title="Click to rename thread">New thread</span>
+          </div>
+          <span id="headerBranchBadge" class="branch-pill mono">Local</span>
+        </div>
+
+        <div class="header-right">
+          <button id="btnSpawnAgent" class="chip-btn" hidden title="Add parallel worktree agent inside this thread">
+            <svg viewBox="0 0 16 16" class="ico"><circle cx="6" cy="5.5" r="2.2"/><path d="M2.2 12.8c0-2.1 1.7-3.6 3.8-3.6s3.8 1.5 3.8 3.6"/><line x1="12.5" y1="6" x2="12.5" y2="10.4"/><line x1="10.3" y1="8.2" x2="14.7" y2="8.2"/></svg>
+            <span>+ Agent</span>
+          </button>
+
+          <div class="inspector-toggles">
+            <button class="insp-btn" data-pane="paneDiff" title="Worktree Changes &amp; Merge">
+              <span>Changes</span>
+              <span id="badgeDiff" class="cnt-badge" hidden>0</span>
+            </button>
+            <button class="insp-btn" data-pane="paneStage" title="M4 Deliverables &amp; Red-Pen Monitor">
+              <span>Stage</span>
+              <span id="badgeStage" class="cnt-badge" hidden>0</span>
+            </button>
+            <button class="insp-btn" data-pane="paneBoard" title="Shared #seq Agent Board">
+              <span>Board</span>
+              <span id="badgeBoard" class="cnt-badge" hidden>0</span>
+            </button>
+            <button class="insp-btn" data-pane="paneTrace" title="Execution Trace &amp; Slot Quota">
+              <span>Trace</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div id="memberStrip" class="member-strip" hidden></div>
+
+      <div id="chatStream" class="chat-stream"></div>
+
+      <!-- T3 Code Floating Rounded Pill Composer -->
+      <div class="composer-shell">
+        <div id="composerCard" class="composer-card">
+          <div id="composerChips" class="composer-chips" hidden></div>
+
+          <textarea id="promptInput" rows="2" placeholder="Ask anything... (Enter to send · Shift+Enter newline · Ctrl+Enter background thread)"></textarea>
+
+          <div class="composer-bar">
+            <div class="composer-pills">
+              <button id="btnProviderPill" type="button" class="c-pill" title="Switch CLI Provider / Model (Shift+Click inside menu for parallel multi-engine)">
+                <span id="providerDot" class="dot ok"></span>
+                <span id="providerPillText">Auto Rotate</span>
+                <svg viewBox="0 0 12 12" class="chev"><polyline points="3,4.5 6,7.5 9,4.5"/></svg>
+              </button>
+
+              <button id="btnWorkspacePill" type="button" class="c-pill" title="Switch Local checkout vs Isolated Git Worktree (Ctrl+Shift+X)">
+                <svg viewBox="0 0 16 16" class="ico"><circle cx="5" cy="4" r="1.6"/><circle cx="5" cy="12" r="1.6"/><circle cx="11.5" cy="6.5" r="1.6"/><path d="M5 5.6v4.8M5 8.5c3 0 6.5-.2 6.5-1"/></svg>
+                <span id="workspacePillText">Local</span>
+                <svg viewBox="0 0 12 12" class="chev"><polyline points="3,4.5 6,7.5 9,4.5"/></svg>
+              </button>
+
+              <button id="btnEffortPill" type="button" class="c-pill" title="Reasoning / Thinking Effort">
+                <span id="effortPillText">Default</span>
+                <svg viewBox="0 0 12 12" class="chev"><polyline points="3,4.5 6,7.5 9,4.5"/></svg>
+              </button>
+
+              <button id="btnContextPill" type="button" class="c-pill" title="Attach Portable Skill or --add-dir Reference Folder">
+                <svg viewBox="0 0 16 16" class="ico"><line x1="8" y1="3.2" x2="8" y2="12.8"/><line x1="3.2" y1="8" x2="12.8" y2="8"/></svg>
+                <span>Context</span>
+              </button>
+            </div>
+
+            <div class="composer-right">
+              <span id="turnStatusText" class="composer-status"></span>
+              <button id="btnSendTurn" type="button" class="send-btn" title="Send (Enter) · Background Thread (Ctrl+Enter)">
+                <span>Send</span>
+                <svg viewBox="0 0 16 16" class="ico"><path d="M3.5 8h9M8.8 4.2L12.6 8l-3.8 3.8"/></svg>
+              </button>
+              <button id="btnStopTurn" type="button" class="stop-btn" hidden title="Stop &amp; Terminate CLI Process Tree">
+                <svg viewBox="0 0 16 16" class="ico"><rect x="4" y="4" width="8" height="8" rx="1.2" fill="currentColor"/></svg>
+                <span>Stop</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- On-Demand Right Inspector (Closed by default like T3 Code!) -->
+    <aside id="rightRail" class="t3-inspector" hidden>
+      <div class="insp-head">
+        <span id="inspTitle" class="insp-title">Inspector</span>
+        <div class="row-tight">
+          <button id="btnWideStage" class="icon-btn" title="Expand / Restore Inspector Width">
+            <svg viewBox="0 0 16 16" class="ico"><polyline points="6,3 2.5,3 2.5,6.5"/><polyline points="10,13 13.5,13 13.5,9.5"/><line x1="2.5" y1="3" x2="6.8" y2="7.3"/><line x1="13.5" y1="13" x2="9.2" y2="8.7"/></svg>
+          </button>
+          <button id="btnCloseInspector" class="icon-btn" title="Close Inspector (])">
+            <svg viewBox="0 0 16 16" class="ico"><line x1="3.5" y1="3.5" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="3.5" y2="12.5"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <section id="paneStage" class="obs-pane">
+        <div class="row-between">
+          <div class="row-tight">
+            <span class="label">Deliverables</span>
+            <select id="stageMemberFilter" class="compact-sel"><option value="">All agents</option></select>
+          </div>
+          <button id="btnRefreshStage" class="mini-btn">Scan Disk</button>
+        </div>
+        <div id="deliverableList" class="deliv-list"></div>
+
+        <div id="stageMonitorBox" class="monitor-card" hidden>
+          <div class="monitor-head">
+            <span id="monitorTitle" class="mono ellipsis"></span>
+            <span id="monitorMeta" class="badge"></span>
+          </div>
+          <div id="monitorViewport" class="monitor-viewport"></div>
+          <div id="monitorTransport" class="monitor-transport" hidden></div>
+          <div class="redpen-bar">
+            <div class="row-between">
+              <span id="redpenPins" class="mono hint">Drag on frame to draw Red-Pen region</span>
+              <button id="btnClearRegion" class="mini-btn" hidden>Clear Box</button>
+            </div>
+            <textarea id="redpenNote" rows="2" placeholder="Director Red-Pen feedback to @agent (Ctrl+Enter)..."></textarea>
+            <div class="row-between">
+              <label class="chk-inline"><input type="checkbox" id="redpenRunTurn" checked><span>Send continuation turn</span></label>
+              <button id="btnSendRedpen" class="primary">Send Red-Pen</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-head"><span class="label">Red-Pen History</span></div>
+        <div id="annotationList" class="ann-list"></div>
+      </section>
+
+      <section id="paneDiff" class="obs-pane">
+        <div class="box">
+          <div class="row-tight">
+            <button id="btnRefreshDiff">Refresh Diff</button>
+            <button id="btnPreflight">Preflight</button>
+            <button id="btnMerge" class="primary ml-auto">Merge to Local</button>
+          </div>
+          <input id="allowedPathsInput" placeholder="Optional allowed_paths prefixes (comma-separated)">
+          <label class="chk-inline"><input type="checkbox" id="releaseAfterMerge"><span>Release worktree after merge</span></label>
+          <div id="diffMeta" class="hint mono">Select a Worktree agent to inspect changes.</div>
+        </div>
+
+        <div id="diffPinBar" class="box redpen-pin-box" hidden>
+          <div class="row-between">
+            <span id="diffPinLabel" class="mono amber-txt"></span>
+            <button id="btnCancelDiffPin" class="mini-btn">Close</button>
+          </div>
+          <div class="row-tight">
+            <input id="diffPinNote" placeholder="Line-pinned feedback to @agent..." class="flex-1">
+            <button id="btnSendDiffPin" class="primary">Send</button>
+          </div>
+        </div>
+        <div id="diffViewer" class="diff-viewer"></div>
+      </section>
+
+      <section id="paneBoard" class="obs-pane">
+        <div class="box">
+          <div class="row-tight">
+            <input id="boardAuthor" value="user" placeholder="author" class="w-80">
+            <label class="chk-inline"><input type="checkbox" id="boardWake" checked><span>Wake @mentions</span></label>
+            <button id="btnPostBoard" class="primary ml-auto">Post</button>
+          </div>
+          <textarea id="boardBody" rows="2" placeholder="Post to shared #seq board (e.g. @codex review diff)..."></textarea>
+        </div>
+        <div id="boardList" class="stack-list"></div>
+      </section>
+
+      <section id="paneTrace" class="obs-pane">
+        <div class="row-between">
+          <span class="label">Provider Health &amp; Quota</span>
+          <button id="btnRefreshEconomy" class="mini-btn">Refresh</button>
+        </div>
+        <div id="economyCards" class="stack-list"></div>
+        <div class="section-head"><span class="label">Recent Slot Usage</span></div>
+        <div id="usageTableWrap" class="usage-wrap"></div>
+        <div class="row-between">
+          <span class="label">Execution Trace</span>
+          <button id="btnRefreshTrace" class="mini-btn">Refresh</button>
+        </div>
+        <pre id="traceView" class="mono-pre">No trace events recorded yet.</pre>
+      </section>
+    </aside>
+  </div>
+
+  <!-- Floating Contextual Popover Host (managed by popovers.js) -->
+  <div id="popoverHost" class="popover-host" hidden></div>
+
+  <!-- Project Folder Browser Modal -->
+  <div id="projectModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="drawer-head">
+        <div>
+          <div class="drawer-title">Open Git Project</div>
+          <div class="hint">Select a local Git repository or paste its path directly</div>
+        </div>
+        <button id="btnCloseProjectModal" class="icon-btn" title="Close (Esc)">
+          <svg viewBox="0 0 16 16" class="ico"><line x1="3.5" y1="3.5" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="3.5" y2="12.5"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="row-tight">
+          <button id="btnFsUp" class="mini-btn" title="Parent directory">Up</button>
+          <input id="fsPathInput" placeholder="D:\Code\YourRepo" class="flex-1 mono">
+          <button id="btnFsGo" class="mini-btn">Browse</button>
+        </div>
+        <div id="fsStatusHint" class="hint mono"></div>
+        <div id="fsDirList" class="fs-dir-list"></div>
+      </div>
+      <div class="drawer-foot">
+        <span id="fsRepoBadge" class="badge"></span>
+        <button id="btnConfirmProject" class="primary">Open Project</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Providers & Multi-Account Profiles Drawer -->
+  <div id="slotsDrawer" class="drawer-backdrop" hidden>
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <div>
+          <div class="drawer-title">Providers &amp; Multi-Account Slots</div>
+          <div id="cfgPathLabel" class="hint mono">~/.aperture/config.toml</div>
+        </div>
+        <button data-close-drawer="slotsDrawer" class="icon-btn"><svg viewBox="0 0 16 16" class="ico"><line x1="3.5" y1="3.5" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="3.5" y2="12.5"/></svg></button>
+      </div>
+      <div class="drawer-body">
+        <div class="box">
+          <span class="label">Default Rotation Order</span>
+          <input id="cfgDefaultOrder" placeholder="pi:default, codex:default, agy:default, claude:default">
+          <label class="chk-inline"><input type="checkbox" id="cfgTraceEnabled" checked><span>Record execution trace (trace.jsonl)</span></label>
+        </div>
+        <div class="row-between"><span class="label">Configured Profiles</span><button id="btnAddProfile">+ Add Account Slot</button></div>
+        <div id="cfgProfilesList" class="stack-list"></div>
+      </div>
+      <div class="drawer-foot">
+        <span id="cfgStatusMsg" class="hint mono"></span>
+        <button id="btnSaveConfig" class="primary">Save &amp; Hot-Reload</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Portable Markdown Skills Drawer -->
+  <div id="skillsDrawer" class="drawer-backdrop" hidden>
+    <div class="drawer-panel drawer-wide">
+      <div class="drawer-head">
+        <div>
+          <div class="drawer-title">Portable Markdown Skills</div>
+          <div class="hint mono">~/.aperture/skills/*.md — zero target-repo pollution</div>
+        </div>
+        <button data-close-drawer="skillsDrawer" class="icon-btn"><svg viewBox="0 0 16 16" class="ico"><line x1="3.5" y1="3.5" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="3.5" y2="12.5"/></svg></button>
+      </div>
+      <div class="drawer-body skills-split">
+        <div class="skills-nav">
+          <div class="row-tight"><input id="newSkillName" placeholder="new-skill-id" class="flex-1"><button id="btnCreateSkill">New</button></div>
+          <div id="skillsDrawerList" class="stack-list"></div>
+        </div>
+        <div class="skills-editor">
+          <div class="row-between"><span id="activeSkillTitle" class="mono amber-txt">Select or create a skill</span><span id="activeSkillPath" class="hint mono"></span></div>
+          <textarea id="skillContentEditor" class="mono-editor" placeholder="---\nname: clean-review\n---\nInstructions..."></textarea>
+        </div>
+      </div>
+      <div class="drawer-foot">
+        <button id="btnDeleteSkill" class="danger">Delete</button>
+        <span id="skillStatusMsg" class="hint mono ml-auto"></span>
+        <button id="btnSaveSkill" class="primary">Save Skill</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/popovers.js"></script>
+  <script src="/assets/stage.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

@@ -16,7 +16,7 @@ use crate::engine::runner::{
     json_u64, resolve_cli_binary, run_streaming_command, truncate_chars,
 };
 use crate::engine::switcher::EngineKind;
-use crate::infra::process::CancelHandle;
+use crate::infra::process::{CancelHandle, headless_command};
 
 const MAX_PREVIEW_CHARS: usize = 200;
 
@@ -38,7 +38,7 @@ pub fn resolve_agy_binary(hint: &Path) -> PathBuf {
 /// 根据 [`LaunchContext`] 与 [`RunOptions`] 组装 `agy` 无头流式命令。
 pub fn build_agy_command(ctx: &LaunchContext, opts: &RunOptions) -> Command {
     let binary = resolve_agy_binary(&ctx.target.binary_hint);
-    let mut cmd = Command::new(binary);
+    let mut cmd = headless_command(binary);
     cmd.args(["--output-format", "stream-json"]);
 
     if let Some(id) = &ctx.native_session_id {

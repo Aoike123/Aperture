@@ -3,9 +3,10 @@
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use crate::infra::paths::{normalize_path, strip_verbatim_prefix};
+use crate::infra::process::headless_command;
 
 fn run_git_raw<I, S>(dir: &Path, args: I) -> Result<Output, String>
 where
@@ -13,7 +14,7 @@ where
     S: AsRef<OsStr>,
 {
     let clean_dir = strip_verbatim_prefix(dir);
-    Command::new("git")
+    headless_command("git")
         .arg("-C")
         .arg(&clean_dir)
         .args(args)
@@ -122,7 +123,7 @@ pub fn apply_patch(worktree_dir: &Path, patch: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     let clean_dir = strip_verbatim_prefix(worktree_dir);
-    let mut child = Command::new("git")
+    let mut child = headless_command("git")
         .arg("-C")
         .arg(&clean_dir)
         .args(["apply", "--allow-empty", "-"])
@@ -180,7 +181,7 @@ pub fn worktree_add_detached(
             .map_err(|e| format!("failed to create parent {}: {e}", parent.display()))?;
     }
 
-    let output = Command::new("git")
+    let output = headless_command("git")
         .arg("-C")
         .arg(&clean_repo)
         .args(["worktree", "add", "--detach"])
@@ -203,7 +204,7 @@ pub fn worktree_add_detached(
 pub fn worktree_remove_force(repo_dir: &Path, worktree_dir: &Path) -> Result<(), String> {
     let clean_repo = strip_verbatim_prefix(repo_dir);
     let clean_wt = strip_verbatim_prefix(worktree_dir);
-    let output = Command::new("git")
+    let output = headless_command("git")
         .arg("-C")
         .arg(&clean_repo)
         .args(["worktree", "remove", "--force"])

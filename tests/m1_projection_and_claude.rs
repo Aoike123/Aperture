@@ -2,10 +2,11 @@
 //! 验证 `cc` 别名与号池隔离、跨引擎 `parentUuid` / `parentId` 原生多轮投影与往返增量追加，
 //! 以及未安装 `agy-bridge` 时的透明安全降级（绝不伪造 `AGENTS.md`）。
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,22 +26,9 @@ use serde::Deserialize;
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 static PROJ_MOCK_BIN: OnceLock<PathBuf> = OnceLock::new();
-const MOCK_CLI_SRC: &str = include_str!("fixtures/mock_cli.rs");
 
 fn mock_cli_binary() -> &'static PathBuf {
-    PROJ_MOCK_BIN.get_or_init(|| {
-        let dir = std::env::temp_dir().join("aperture-m1-proj-mock");
-        fs::create_dir_all(&dir).unwrap();
-        let pid = std::process::id();
-        let src = dir.join(format!("proj_mock_{pid}.rs"));
-        let bin = dir.join(format!("proj_mock_{pid}{}", std::env::consts::EXE_SUFFIX));
-        fs::write(&src, MOCK_CLI_SRC).unwrap();
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let output = Command::new(rustc).arg(&src).arg("-O").arg("-o").arg(&bin).output().unwrap();
-        assert!(output.status.success(), "rustc failed: {}", String::from_utf8_lossy(&output.stderr));
-        let _ = fs::remove_file(&src);
-        bin
-    })
+    PROJ_MOCK_BIN.get_or_init(support::shared_mock_cli_binary)
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,7 +61,7 @@ impl ProjFixture {
         fs::create_dir_all(&home).unwrap();
 
         let git = |args: &[&str]| {
-            let o = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            let o = support::headless_cmd("git").arg("-C").arg(&repo).args(args).output().unwrap();
             assert!(o.status.success(), "git {:?} failed", args);
         };
         git(&["init"]);

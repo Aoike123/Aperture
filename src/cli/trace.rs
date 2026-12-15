@@ -1,4 +1,4 @@
-//! `aperture trace` 子命令：按轮次展示或导出 DSH 风格的运行轨迹看板。
+//! `aperture trace` 子命令：按轮次展示或导出结构化运行轨迹看板。
 
 use aperture_core::infra::paths::AperturePaths;
 use aperture_core::infra::trace::{format_trace_board, read_trace_events};

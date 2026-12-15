@@ -3,7 +3,6 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -274,7 +273,7 @@ fn create_junction(link_path: &Path, target_path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         // Windows 下使用 `mklink /J` 创建目录联接，无需管理员权限或开发者模式即可工作。
-        let output = Command::new("cmd")
+        let output = crate::infra::process::headless_command("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&clean_link)
             .arg(&clean_target)

@@ -1,11 +1,12 @@
-//! M1 号池槽位隔离与 DSH 风格轨迹看板集成测试：
+//! M1 号池槽位隔离与运行轨迹看板集成测试：
 //! 验证同引擎多账号轮换零串号、Aborted 不降级、全链路轨迹（注入身份 + 真实工具活动 + 密钥脱敏）、
 //! 以及通过配置或参数零开销关闭轨迹日志。
+
+mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,22 +23,9 @@ use serde::Deserialize;
 
 static NEXT_SLOT_SEQ: AtomicU64 = AtomicU64::new(1);
 static SLOT_MOCK_BIN: OnceLock<PathBuf> = OnceLock::new();
-const MOCK_CLI_SRC: &str = include_str!("fixtures/mock_cli.rs");
 
 fn mock_cli_binary() -> &'static PathBuf {
-    SLOT_MOCK_BIN.get_or_init(|| {
-        let dir = std::env::temp_dir().join("aperture-m1-slot-mock");
-        fs::create_dir_all(&dir).unwrap();
-        let pid = std::process::id();
-        let src = dir.join(format!("slot_mock_{pid}.rs"));
-        let bin = dir.join(format!("slot_mock_{pid}{}", std::env::consts::EXE_SUFFIX));
-        fs::write(&src, MOCK_CLI_SRC).unwrap();
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let output = Command::new(rustc).arg(&src).arg("-O").arg("-o").arg(&bin).output().unwrap();
-        assert!(output.status.success(), "rustc failed: {}", String::from_utf8_lossy(&output.stderr));
-        let _ = fs::remove_file(&src);
-        bin
-    })
+    SLOT_MOCK_BIN.get_or_init(support::shared_mock_cli_binary)
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,7 +55,7 @@ impl SlotTraceFixture {
         fs::create_dir_all(&home).unwrap();
 
         let git = |args: &[&str]| {
-            let o = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            let o = support::headless_cmd("git").arg("-C").arg(&repo).args(args).output().unwrap();
             assert!(o.status.success(), "git {:?} failed", args);
         };
         git(&["init"]);
@@ -101,7 +89,7 @@ impl Drop for SlotTraceFixture {
 }
 
 #[test]
-fn same_engine_account_pool_rotates_cleanly_and_records_dsh_trace_board() {
+fn same_engine_account_pool_rotates_cleanly_and_records_trace_board() {
     let fx = SlotTraceFixture::new("pool-trace");
     let bin = mock_cli_binary().clone();
     let cap_str = strip_verbatim_prefix(&fx.capture_file).to_string_lossy().into_owned();
@@ -181,7 +169,7 @@ fn same_engine_account_pool_rotates_cleanly_and_records_dsh_trace_board() {
     assert_eq!(calls[1].prompt, "跑一次同引擎号池轮换");
     assert!(calls[1].args.windows(2).any(|w| w == ["--model", "gpt-5"]));
 
-    // 校验 DSH 风格轨迹看板记录了全部注入身份、工具活动与密钥脱敏。
+    // 校验运行轨迹看板记录了全部注入身份、工具活动与密钥脱敏。
     let trace_path = rot.trace_path.expect("trace should be enabled by default");
     let events = read_trace_events(&trace_path).unwrap();
     assert!(events.iter().any(|e| matches!(&e.kind, TraceEventKind::RouteSelected { .. })));

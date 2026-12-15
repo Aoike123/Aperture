@@ -140,12 +140,12 @@ pub fn extract_cross_slot_assets(
 mod tests {
     use super::*;
     use crate::engine::switcher::EngineKind;
+    use crate::infra::process::headless_command;
     use std::fs;
-    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn git_ok(dir: &Path, args: &[&str]) {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        let out = headless_command("git").arg("-C").arg(dir).args(args).output().unwrap();
         assert!(out.status.success(), "git {:?} failed", args);
     }
 

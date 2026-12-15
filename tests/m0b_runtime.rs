@@ -1,10 +1,12 @@
 //! M0b 运行时集成测试：离线确定性验证进程树清理、JSONL 流式事件、无损传参、续聊与超时强杀。
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +15,7 @@ use aperture_core::engine::launch::prepare_launch;
 use aperture_core::engine::pi::run_pi_turn;
 use aperture_core::engine::switcher::{EngineKind, EngineProfile, RouteRequest, StaticSwitcher};
 use aperture_core::infra::paths::{AperturePaths, normalize_path};
-use aperture_core::infra::process::{ManagedChild, is_process_alive};
+use aperture_core::infra::process::{ManagedChild, headless_command, is_process_alive};
 use aperture_core::session::{Session, WorkspaceMode};
 use aperture_core::workspace::SharedWorkspace;
 use aperture_core::workspace::worktree::AllocateOptions;
@@ -93,7 +95,7 @@ impl Drop for RuntimeFixture {
 }
 
 fn run_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = headless_command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -129,27 +131,56 @@ fn make_pi_switcher(binary: PathBuf) -> StaticSwitcher {
     }])
 }
 
+const TREE_HELPER_SRC: &str = r#"
+use std::io::Write;
+use std::process::{Command as ProcCmd, Stdio};
+use std::time::Duration;
+
+fn main() {
+    if std::env::args().any(|a| a == "--prewarm") {
+        return;
+    }
+    if std::env::args().any(|a| a == "--grandchild") {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut gc = ProcCmd::new(exe);
+    gc.arg("--grandchild")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        gc.creation_flags(0x0800_0000);
+    }
+    let child = gc.spawn().expect("spawn grandchild");
+    println!("{}", child.id());
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(Duration::from_secs(60));
+}
+"#;
+
 #[test]
 fn windows_job_object_kills_entire_process_tree() {
+    let helper_bin = support::compile_cached_fixture("m0b_tree_helper", TREE_HELPER_SRC);
+    let _ = headless_command(&helper_bin)
+        .arg("--prewarm")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args([
-            "/C",
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "Write-Output $PID; [Console]::Out.Flush(); Start-Sleep -Seconds 60",
-        ]);
+        let mut c = headless_command("cmd");
+        c.arg("/C").arg(&helper_bin);
         c
     };
 
     #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new("sh");
-        c.args(["-c", "sleep 60 & echo $!; wait"]);
-        c
-    };
+    let mut cmd = headless_command(&helper_bin);
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
